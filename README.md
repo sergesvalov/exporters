@@ -8,6 +8,7 @@ Written with the help of [Claude Code](https://claude.com/claude-code).
 |----------|-----------------|-------------------|
 | [cyprus-dams-exporter](cyprus-dams-exporter/) | Water levels of Cyprus reservoirs (dams) from the public fragmata.info API, refreshed twice a day. | [cyprus-dams.json](cyprus-dams-exporter/grafana/cyprus-dams.json) |
 | [sagemcom-router-exporter](sagemcom-router-exporter/) | Sagemcom home router (GUI 2.0 JSON API): Wi-Fi clients and radios, internet and optical line, LAN ports, devices, neighboring networks. | [sagemcom-router.json](sagemcom-router-exporter/grafana/sagemcom-router.json) |
+| [weather-exporter](weather-exporter/) | Weather at one place (Paphos by default) from free sources without keys: Open-Meteo forecast and air quality, airport METAR, the official forecast (WMO) and warnings (MeteoAlarm). | [weather.json](weather-exporter/grafana/weather.json) |
 | [tplink-deco-exporter](tplink-deco-exporter/) | TP-Link Deco Wi-Fi mesh: nodes, satellite links, channels, which client is on which Deco and band. | [tplink-deco.json](tplink-deco-exporter/grafana/tplink-deco.json) |
 
 Addresses, logins and passwords are never stored in this repository: each exporter reads them

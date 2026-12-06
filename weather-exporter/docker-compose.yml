@@ -1,0 +1,21 @@
+# Settings come from .env (copy .env.example); all are optional. .env stays out of git.
+services:
+  weather-exporter:
+    # Built here by default; a CI deploy sets IMAGE to the image pushed to the registry.
+    image: ${IMAGE:-weather-exporter}
+    build: .
+    container_name: weather-exporter
+    restart: unless-stopped
+    ports:
+      - "${PORT:-9878}:${PORT:-9878}"
+    environment:
+      - PORT=${PORT:-9878}
+      - LOCATION_NAME=${LOCATION_NAME:-Paphos}
+      - LATITUDE=${LATITUDE:-34.7754}
+      - LONGITUDE=${LONGITUDE:-32.4245}
+      - TIMEZONE=${TIMEZONE:-Asia/Nicosia}
+      - METAR_STATION=${METAR_STATION:-LCPH}
+      - WMO_CITY_ID=${WMO_CITY_ID:-1442}
+      - METEOALARM_COUNTRY=${METEOALARM_COUNTRY:-cyprus}
+      - METEOALARM_AREAS=${METEOALARM_AREAS:-}
+      - AIR_QUALITY=${AIR_QUALITY:-on}

@@ -1,0 +1,107 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:cap="urn:oasis:names:tc:emergency:cap:1.2">
+  <link rel="hub" href="https://pubsubhubbub.appspot.com/"/>
+  <link type="application/atom+xml" rel="self" href="https://feeds.meteoalarm.org/feeds/meteoalarm-legacy-atom-greece"/>
+  <link type="text/html" rel="alternate" href="https://meteoalarm.org"/>
+  <rights>Copyright © 2026 MeteoAlarm.Org. Licensed under terms equivalent to CC BY 4.0, with additional requirements for redistributing outlined in our Terms and Conditions.</rights>
+  <generator>MeteoAlarm Producer Server</generator>
+  <logo>https://feeds.meteoalarm.org/images/logo.svg</logo>
+  <author>
+    <name>meteoalarm.org</name>
+    <uri>https://meteoalarm.org</uri>
+    <email>meteoalarm@geosphere.at</email>
+  </author>
+  <id>tag:meteoalarm.org,2021-02-19:GR</id>
+  <title>MeteoAlarm - Alerting Europe for Extreme Weather</title>
+  <updated>2026-12-06T10:06:07.127557Z</updated>
+  <entry>
+    <cap:geocode>
+      <valueName>EMMA_ID</valueName>
+      <value>GR001</value>
+    </cap:geocode>
+    <link title="Thessalia" href="https://meteoalarm.org?geocode=EMMA_ID:GR001" hreflang="en"/>
+    <cap:areaDesc>Thessalia</cap:areaDesc>
+    <cap:event>Moderate Rain warning</cap:event>
+    <cap:sent>2026-12-05T13:29:00+00:00</cap:sent>
+    <cap:expires>2026-12-07T00:00:00+00:00</cap:expires>
+    <cap:effective>2026-12-05T13:29:00+00:00</cap:effective>
+    <cap:onset>2026-12-06T00:00:00+00:00</cap:onset>
+    <cap:certainty>Likely</cap:certainty>
+    <cap:severity>Moderate</cap:severity>
+    <cap:urgency>Expected</cap:urgency>
+    <cap:scope>Public</cap:scope>
+    <cap:message_type>Update</cap:message_type>
+    <cap:status>Actual</cap:status>
+    <cap:identifier>2.49.0.0.300.0.GR.261205132900.002000001</cap:identifier>
+    <link type="application/cap+xml" href="https://feeds.meteoalarm.org/api/v1/warnings/feeds-greece/b6654654-344c-4c85-aff1-4ed6ad5d9d25"/>
+    <link title="Greece" rel="related" href="https://meteoalarm.org?region=GR" hreflang="en"/>
+    <author>
+      <name>meteoalarm.org</name>
+      <uri>https://meteoalarm.org</uri>
+    </author>
+    <published>2026-12-05T13:29:00Z</published>
+    <id>https://feeds.meteoalarm.org/api/v1/warnings/feeds-greece/b6654654-344c-4c85-aff1-4ed6ad5d9d25?index_info=0&amp;index_area=0&amp;index_geocode=0</id>
+    <title>Yellow Rain Warning issued for Greece - Thessalia</title>
+    <updated>2026-12-05T13:29:00Z</updated>
+  </entry>
+  <entry>
+    <cap:geocode>
+      <valueName>EMMA_ID</valueName>
+      <value>GR003</value>
+    </cap:geocode>
+    <link title="East Sterea &amp;amp; Evvoia" href="https://meteoalarm.org?geocode=EMMA_ID:GR003" hreflang="en"/>
+    <cap:areaDesc>East Sterea &amp;amp; Evvoia</cap:areaDesc>
+    <cap:event>Moderate low-temperature warning</cap:event>
+    <cap:sent>2026-12-05T12:22:00+00:00</cap:sent>
+    <cap:expires>2026-12-06T06:00:00+00:00</cap:expires>
+    <cap:effective>2026-12-05T12:22:00+00:00</cap:effective>
+    <cap:onset>2026-12-06T00:00:00+00:00</cap:onset>
+    <cap:certainty>Likely</cap:certainty>
+    <cap:severity>Moderate</cap:severity>
+    <cap:urgency>Expected</cap:urgency>
+    <cap:scope>Public</cap:scope>
+    <cap:message_type>Alert</cap:message_type>
+    <cap:status>Actual</cap:status>
+    <cap:identifier>2.49.0.0.300.0.GR.261205122200.000001003</cap:identifier>
+    <link type="application/cap+xml" href="https://feeds.meteoalarm.org/api/v1/warnings/feeds-greece/4c167d42-e883-4555-a316-911c2da3c976"/>
+    <link title="Greece" rel="related" href="https://meteoalarm.org?region=GR" hreflang="en"/>
+    <author>
+      <name>meteoalarm.org</name>
+      <uri>https://meteoalarm.org</uri>
+    </author>
+    <published>2026-12-05T12:22:00Z</published>
+    <id>https://feeds.meteoalarm.org/api/v1/warnings/feeds-greece/4c167d42-e883-4555-a316-911c2da3c976?index_info=0&amp;index_area=0&amp;index_geocode=0</id>
+    <title>Yellow Low-temperature Warning issued for Greece - East Sterea &amp;amp; Evvoia</title>
+    <updated>2026-12-05T12:22:00Z</updated>
+  </entry>
+  <entry>
+    <cap:geocode>
+      <valueName>EMMA_ID</valueName>
+      <value>GR006</value>
+    </cap:geocode>
+    <link title="West Makedonia" href="https://meteoalarm.org?geocode=EMMA_ID:GR006" hreflang="en"/>
+    <cap:areaDesc>West Makedonia</cap:areaDesc>
+    <cap:event>Orange Warning</cap:event>
+    <cap:sent>2026-12-05T12:14:00+00:00</cap:sent>
+    <cap:expires>2026-12-06T06:00:00+00:00</cap:expires>
+    <cap:effective>2026-12-05T12:14:00+00:00</cap:effective>
+    <cap:onset>2026-12-06T00:00:00+00:00</cap:onset>
+    <cap:certainty>Likely</cap:certainty>
+    <cap:severity>Severe</cap:severity>
+    <cap:urgency>Expected</cap:urgency>
+    <cap:scope>Public</cap:scope>
+    <cap:message_type>Alert</cap:message_type>
+    <cap:status>Actual</cap:status>
+    <cap:identifier>2.49.0.0.300.0.GR.261205121400.000001006</cap:identifier>
+    <link type="application/cap+xml" href="https://feeds.meteoalarm.org/api/v1/warnings/feeds-greece/da1d28ca-a588-4e19-b720-5ab948bbc310"/>
+    <link title="Greece" rel="related" href="https://meteoalarm.org?region=GR" hreflang="en"/>
+    <author>
+      <name>meteoalarm.org</name>
+      <uri>https://meteoalarm.org</uri>
+    </author>
+    <published>2026-12-05T12:14:00Z</published>
+    <id>https://feeds.meteoalarm.org/api/v1/warnings/feeds-greece/da1d28ca-a588-4e19-b720-5ab948bbc310?index_info=0&amp;index_area=0&amp;index_geocode=0</id>
+    <title>Orange Low-temperature Warning issued for Greece - West Makedonia</title>
+    <updated>2026-12-05T12:14:00Z</updated>
+  </entry>
+</feed>

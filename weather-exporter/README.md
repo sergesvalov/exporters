@@ -1,0 +1,158 @@
+# Weather exporter
+
+Prometheus exporter for the weather at one place, Paphos (Cyprus) by default. It combines free
+sources that need no API key or account:
+
+| Source | What | Default poll |
+|--------|------|--------------|
+| `forecast`: [Open-Meteo](https://open-meteo.com) forecast API | Current conditions (model data, 15-minute steps), the next 48 hours, the next 7 days, sunrise and sunset | 15 min |
+| `air_quality`: Open-Meteo air quality API | European AQI, PM10, PM2.5, Saharan dust, ozone, NO2 | 1 h |
+| `metar`: METAR of a nearby airport ([aviationweather.gov](https://aviationweather.gov/data/api/)) | What the instruments measure: temperature, dew point, wind, pressure, visibility, clouds | 10 min |
+| `official`: [WMO World Weather](https://worldweather.wmo.int) | The official forecast of the national weather service (for Cyprus: the Department of Meteorology) | 1 h |
+| `warnings`: [MeteoAlarm](https://meteoalarm.org) | Official yellow / orange / red weather warnings of one country | 15 min |
+
+Model and station readings share metric names and differ by the `source` label (`model` /
+`station`), so the two fit on one graph: the model describes the grid cell around the place, the
+station is a real thermometer, usually at an airport a few kilometres away.
+
+Only the Python standard library is used, so the image is plain `python:3.15-alpine`.
+
+## Run
+
+Every setting is optional; for another place copy `.env.example` to `.env` and set at least
+`LOCATION_NAME`, `LATITUDE`, `LONGITUDE` and `TIMEZONE`. Then:
+
+```sh
+docker compose up -d --build
+curl -s localhost:9878/metrics | grep ^weather_
+```
+
+Without Docker (Python 3.10+):
+
+```sh
+LOCATION_NAME=Paphos python weather_exporter.py
+```
+
+## Configuration
+
+All settings are environment variables. They can also come from a JSON file named by
+`CONFIG_FILE`, with the same names in lower case; environment variables win.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `PORT` | `9878` | Port of `/metrics` and `/health`. |
+| `LISTEN_ADDRESS` | `0.0.0.0` | Address to listen on. |
+| `LOCATION_NAME` | `Paphos` | Value of the `location` label on every series. |
+| `LATITUDE`, `LONGITUDE` | `34.7754`, `32.4245` | The place, for Open-Meteo. |
+| `TIMEZONE` | `Asia/Nicosia` | Time zone of the daily forecast (where a day starts and ends). |
+| `FORECAST_DAYS` | `7` | Days of the daily forecast (1-16). |
+| `FORECAST_HOURS` | `48` | Hours of the hourly forecast (1-168). |
+| `AIR_QUALITY` | `on` | `off` turns the air quality source off. |
+| `METAR_STATION` | `LCPH` | ICAO code of the airport whose METAR to read; `off` = none. |
+| `WMO_CITY_ID` | `1442` | City of the official forecast: the number in its page address on worldweather.wmo.int; `off` = none. |
+| `METEOALARM_COUNTRY` | `cyprus` | Country feed of MeteoAlarm (`feeds.meteoalarm.org/feeds/meteoalarm-legacy-atom-<country>`); `off` = none. |
+| `METEOALARM_AREAS` | empty (all) | Areas of that country to keep, comma-separated, as in the feed's `cap:areaDesc`. |
+| `FORECAST_SECONDS`, `AIR_QUALITY_SECONDS`, `METAR_SECONDS`, `OFFICIAL_SECONDS`, `WARNINGS_SECONDS` | `900`, `3600`, `600`, `3600`, `900` | Poll interval of each source, seconds (minimum 60). |
+| `REQUEST_TIMEOUT` | `20` | Request timeout, seconds. |
+
+Each source keeps its last good data; a source that fails is retried after 5 minutes and its data
+is dropped from `/metrics` after three of its intervals without success. `/health` returns 200
+while the forecast source is fresh; the others have their own `weather_source_up`. With the
+defaults the exporter makes about 170 requests a day, well within Open-Meteo's free
+non-commercial limit (10 000 a day).
+
+## Metrics
+
+Every series has the label `location`. Units are SI: degrees Celsius, metres per second, metres,
+hPa, mm, ratios 0-1, Unix timestamps in seconds.
+
+Current conditions, `source="model"` (Open-Meteo) and `source="station"` (METAR):
+
+| Metric | Sources | Meaning |
+|--------|---------|---------|
+| `weather_temperature_celsius` | both | Air temperature at 2 m. |
+| `weather_dew_point_celsius` | both | Dew point. |
+| `weather_relative_humidity_ratio` | both | Relative humidity; the station value is computed from temperature and dew point. |
+| `weather_pressure_msl_hpa` | both | Pressure at mean sea level. |
+| `weather_wind_speed_meters_per_second`, `weather_wind_gust_meters_per_second`, `weather_wind_direction_degrees` | both | Wind at 10 m; gusts only when the station reports them, no direction for variable wind. |
+| `weather_cloud_cover_ratio` | both | Cloud cover; the station reports the densest layer in oktas / 8. |
+| `weather_observation_timestamp_seconds` | both | Time the values are valid for. |
+| `weather_apparent_temperature_celsius`, `weather_precipitation_mm`, `weather_code`, `weather_uv_index`, `weather_is_day` | model | Feels-like temperature, precipitation of the current 15 minutes, [WMO weather code](https://open-meteo.com/en/docs#weather_variable_documentation), UV index, daylight. |
+| `weather_visibility_meters`, `weather_cloud_ceiling_meters` | station | Visibility (10000 = 10 km or more); height of the lowest broken or overcast layer. |
+| `weather_metar_info` | station | Always 1; labels `station`, `name`, `weather` (present weather, e.g. `-SHRA`), `raw` (the METAR text). |
+
+Forecast (Open-Meteo):
+
+| Metric | Labels | Meaning |
+|--------|--------|---------|
+| `weather_forecast_hourly_{temperature_celsius,precipitation_mm,precipitation_probability_ratio,wind_gust_meters_per_second}` | `hours_ahead` (0 = current hour) | Hourly forecast. |
+| `weather_forecast_daily_{temperature_max_celsius,temperature_min_celsius,precipitation_mm,precipitation_probability_ratio,wind_speed_max_meters_per_second,wind_gust_max_meters_per_second,uv_index_max,code,daylight_seconds}` | `day` (0 = today) | Daily forecast. |
+| `weather_sunrise_timestamp_seconds`, `weather_sunset_timestamp_seconds` | `day` | Sunrise and sunset. |
+
+Air quality (Open-Meteo, model): `weather_air_quality_index{scale="european"}` (0-20 good,
+20-40 fair, 40-60 moderate, 60-80 poor, 80-100 very poor, 100+ extremely poor),
+`weather_air_{pm10,pm2_5,dust,ozone,nitrogen_dioxide}_micrograms_per_cubic_meter`,
+`weather_air_aerosol_optical_depth`.
+
+Official forecast (WMO): `weather_official_forecast_temperature_{max,min}_celsius{day}`,
+`weather_official_forecast_info{day,date,weather,station}` (always 1),
+`weather_official_forecast_issued_timestamp_seconds`.
+
+Warnings (MeteoAlarm): `weather_warning{area,level,type}` (1 in force now, 0 announced for later;
+expired warnings disappear), `weather_warning_onset_timestamp_seconds` and
+`weather_warning_expires_timestamp_seconds` with the same labels, and `weather_warning_max_level`
+(0 none, 1 yellow, 2 orange, 3 red), always present.
+
+Exporter: `weather_up` (1 while the forecast is fresh) and, per `source`, `weather_source_up`,
+`weather_source_last_success_timestamp_seconds`, `weather_source_errors_total`,
+`weather_source_poll_duration_seconds`, `weather_source_interval_seconds`.
+
+## Grafana dashboard
+
+[`grafana/weather.json`](grafana/weather.json), "Weather": now (model against station), warnings, air quality, the next 48 hours, the next days (model and official forecast) and history.
+
+Import it in Grafana: **Dashboards → New → Import → Upload dashboard JSON file**, then pick your
+Prometheus data source. Or download it directly:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/sergesvalov/exporters/main/weather-exporter/grafana/weather.json
+```
+
+The data source and the place (`Location`) are dashboard variables, so the file also works as is
+with Grafana file provisioning and with several exporters for different places.
+
+## Prometheus
+
+```yaml
+scrape_configs:
+  - job_name: weather
+    scrape_interval: 60s
+    static_configs:
+      - targets: ["weather-exporter:9878"]
+```
+
+Example alerts:
+
+```yaml
+groups:
+  - name: weather
+    rules:
+      - alert: WeatherWarning
+        expr: weather_warning_max_level >= 2
+        annotations:
+          summary: "Orange or red weather warning in force for {{ $labels.location }}"
+      - alert: WeatherExporterDown
+        expr: weather_up == 0
+        for: 1h
+        annotations:
+          summary: The weather forecast has not been read for an hour
+```
+
+## Tests
+
+```sh
+python -m unittest discover -s tests -v
+```
+
+The tests use real responses of every source saved in `tests/` (the warnings feed has entries from
+Greece: Cyprus had none that day) and do not call the network.

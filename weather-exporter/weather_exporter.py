@@ -1,0 +1,534 @@
+#!/usr/bin/env python3
+"""Prometheus exporter for the weather at one place (Paphos, Cyprus by default), read-only.
+
+Free sources without API keys, each polled on its own schedule:
+  forecast     Open-Meteo forecast API: current conditions (15-minute model data), the next
+               FORECAST_HOURS hours and FORECAST_DAYS days, sunrise and sunset;
+  air_quality  Open-Meteo air quality API: European AQI, PM10, PM2.5, dust, ozone, NO2;
+  metar        the METAR of a nearby airport (aviationweather.gov): what the instruments measure;
+  official     the official forecast of the national weather service through WMO World Weather;
+  warnings     official weather warnings from MeteoAlarm (Atom feed of one country).
+Model and station readings share metric names and differ by the `source` label (model / station),
+so both fit on one graph. Every series also has a `location` label. Only the standard library: the
+image is plain python:alpine.
+
+The last snapshot of every source is served on /metrics; a source that keeps failing is dropped
+after three of its intervals. /health answers 200 while the forecast source is fresh.
+
+Settings: environment variables (see README.md): PORT (9878), LISTEN_ADDRESS, LOCATION_NAME,
+LATITUDE, LONGITUDE, TIMEZONE, FORECAST_DAYS, FORECAST_HOURS, METAR_STATION, WMO_CITY_ID,
+METEOALARM_COUNTRY, METEOALARM_AREAS, AIR_QUALITY, <SOURCE>_SECONDS, REQUEST_TIMEOUT; `off` turns a
+source off. Each may also come from a JSON file named by CONFIG_FILE (keys in lower case); the
+environment wins.
+"""
+import html
+import json
+import math
+import os
+import re
+import threading
+import time
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+__version__ = "1.0.0"
+
+
+def load_config(path):
+    if not path:
+        return {}
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+CONFIG = load_config(os.environ.get("CONFIG_FILE"))
+
+
+def setting(env, key, default):
+    """Environment variable first, then the JSON config file, then the default."""
+    value = os.environ.get(env)
+    if value is not None and value.strip():
+        return value.strip()
+    value = CONFIG.get(key)
+    return default if value is None else value
+
+
+def as_list(value):
+    """'a, b' or ['a', 'b'] -> ['a', 'b']."""
+    items = value.split(",") if isinstance(value, str) else (value or [])
+    return [str(i).strip() for i in items if str(i).strip()]
+
+
+OFF = ("0", "false", "no", "off", "none", "-", "")
+
+
+def as_bool(value):
+    return str(value).strip().lower() not in OFF
+
+
+def optional(value):
+    """A source setting: its value, or '' when it is turned off ('off', 'none', ...)."""
+    return "" if str(value).strip().lower() in OFF else str(value).strip()
+
+
+PORT = int(setting("PORT", "port", 9878))
+LISTEN_ADDRESS = setting("LISTEN_ADDRESS", "listen_address", "0.0.0.0")
+LOCATION_NAME = str(setting("LOCATION_NAME", "location_name", "Paphos"))
+LATITUDE = float(setting("LATITUDE", "latitude", 34.7754))
+LONGITUDE = float(setting("LONGITUDE", "longitude", 32.4245))
+TIMEZONE = str(setting("TIMEZONE", "timezone", "Asia/Nicosia"))
+FORECAST_DAYS = min(16, max(1, int(setting("FORECAST_DAYS", "forecast_days", 7))))
+FORECAST_HOURS = min(168, max(1, int(setting("FORECAST_HOURS", "forecast_hours", 48))))
+METAR_STATION = optional(setting("METAR_STATION", "metar_station", "LCPH")).upper()
+WMO_CITY_ID = optional(setting("WMO_CITY_ID", "wmo_city_id", "1442"))
+METEOALARM_COUNTRY = optional(setting("METEOALARM_COUNTRY", "meteoalarm_country", "cyprus")).lower()
+METEOALARM_AREAS = [a.lower() for a in as_list(setting("METEOALARM_AREAS", "meteoalarm_areas", []))]
+AIR_QUALITY = as_bool(setting("AIR_QUALITY", "air_quality", "true"))
+REQUEST_TIMEOUT = float(setting("REQUEST_TIMEOUT", "request_timeout", 20))
+INTERVALS = {  # seconds between polls of each source (minimum 60)
+    "forecast": int(setting("FORECAST_SECONDS", "forecast_seconds", 900)),
+    "air_quality": int(setting("AIR_QUALITY_SECONDS", "air_quality_seconds", 3600)),
+    "metar": int(setting("METAR_SECONDS", "metar_seconds", 600)),
+    "official": int(setting("OFFICIAL_SECONDS", "official_seconds", 3600)),
+    "warnings": int(setting("WARNINGS_SECONDS", "warnings_seconds", 900)),
+}
+RETRY_SECONDS = 300  # after a failure, try again this soon (or at the normal interval, if sooner)
+
+FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+AIR_QUALITY_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
+METAR_URL = "https://aviationweather.gov/api/data/metar"
+WMO_URL = "https://worldweather.wmo.int/en/json/{}_en.json"
+METEOALARM_URL = "https://feeds.meteoalarm.org/feeds/meteoalarm-legacy-atom-{}"
+
+KNOT = 0.514444  # m/s
+FOOT = 0.3048  # m
+STATUTE_MILE = 1609.344  # m
+OKTAS = {"SKC": 0, "CLR": 0, "NSC": 0, "NCD": 0, "CAVOK": 0, "FEW": 2, "SCT": 4, "BKN": 7, "OVC": 8, "OVX": 8}
+LEVELS = {"yellow": 1, "orange": 2, "red": 3}
+SEVERITY_LEVELS = {"minor": 1, "moderate": 1, "severe": 2, "extreme": 3}
+
+
+def log(msg):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
+
+
+def number(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def scaled(value, factor):
+    v = number(value)
+    return None if v is None else round(v * factor, 6)
+
+
+def esc(v):
+    return str(v).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+
+
+class Metrics:
+    def __init__(self, const=None):
+        self.lines, self.meta, self.seen = [], {}, set()
+        self.const = const or {}
+
+    def add(self, name, value, labels=None, help_="", type_="gauge"):
+        value = number(value)
+        if value is None:
+            return
+        self.meta.setdefault(name, (help_, type_))
+        lab = ",".join(f'{k}="{esc(v)}"' for k, v in {**self.const, **(labels or {})}.items())
+        if (name, lab) in self.seen:
+            return  # a duplicate series would make Prometheus reject the whole scrape
+        self.seen.add((name, lab))
+        text = str(int(value)) if value.is_integer() else repr(value)
+        self.lines.append((name, f"{name}{{{lab}}} {text}" if lab else f"{name} {text}"))
+
+    def render(self, skip_meta=()):
+        out, seen = [], set(skip_meta)
+        for name, line in sorted(self.lines, key=lambda x: x[0]):
+            if name not in seen:
+                seen.add(name)
+                h, t = self.meta[name]
+                out += [f"# HELP {name} {h}", f"# TYPE {name} {t}"]
+            out.append(line)
+        return "\n".join(out) + "\n" if out else ""
+
+
+def local_ts(text, utc_offset_seconds):
+    """'2026-12-06T06:43' in a fixed UTC offset -> Unix time, or None."""
+    try:
+        dt = datetime.fromisoformat(str(text))
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=timezone(timedelta(seconds=int(utc_offset_seconds or 0)))).timestamp()
+
+
+# --- Builders: API response -> metrics -------------------------------------------------------
+H = {  # help texts shared by model and station series
+    "temperature": "Air temperature at 2 m, degrees Celsius.",
+    "dew_point": "Dew point at 2 m, degrees Celsius.",
+    "humidity": "Relative humidity at 2 m (0-1).",
+    "pressure": "Air pressure reduced to mean sea level, hPa.",
+    "wind": "Wind speed at 10 m, metres per second.",
+    "gust": "Wind gusts at 10 m, metres per second.",
+    "direction": "Direction the wind comes from, degrees (0 = north).",
+    "clouds": "Cloud cover (0-1); a station reports the densest layer in oktas / 8.",
+}
+
+
+def build_forecast(m, data):
+    cur = data.get("current") or {}
+    model = {"source": "model"}
+    m.add("weather_temperature_celsius", cur.get("temperature_2m"), model, H["temperature"])
+    m.add("weather_apparent_temperature_celsius", cur.get("apparent_temperature"), model,
+          "Apparent (feels-like) temperature, degrees Celsius.")
+    m.add("weather_dew_point_celsius", cur.get("dew_point_2m"), model, H["dew_point"])
+    m.add("weather_relative_humidity_ratio", scaled(cur.get("relative_humidity_2m"), 0.01), model, H["humidity"])
+    m.add("weather_pressure_msl_hpa", cur.get("pressure_msl"), model, H["pressure"])
+    m.add("weather_wind_speed_meters_per_second", cur.get("wind_speed_10m"), model, H["wind"])
+    m.add("weather_wind_gust_meters_per_second", cur.get("wind_gusts_10m"), model, H["gust"])
+    m.add("weather_wind_direction_degrees", cur.get("wind_direction_10m"), model, H["direction"])
+    m.add("weather_cloud_cover_ratio", scaled(cur.get("cloud_cover"), 0.01), model, H["clouds"])
+    m.add("weather_precipitation_mm", cur.get("precipitation"), model,
+          "Precipitation during the current model interval (15 minutes), mm.")
+    m.add("weather_code", cur.get("weather_code"), model, "WMO weather interpretation code (0 clear ... 99 thunderstorm with hail).")
+    m.add("weather_uv_index", cur.get("uv_index"), model, "UV index.")
+    m.add("weather_is_day", cur.get("is_day"), model, "1 between sunrise and sunset.")
+    m.add("weather_observation_timestamp_seconds", local_ts(cur.get("time"), data.get("utc_offset_seconds")), model,
+          "Time the current values are valid for.")
+
+    hourly = data.get("hourly") or {}
+    for field, name, help_, factor in (
+            ("temperature_2m", "temperature_celsius", "Forecast temperature, degrees Celsius.", 1),
+            ("precipitation", "precipitation_mm", "Forecast precipitation during the hour, mm.", 1),
+            ("precipitation_probability", "precipitation_probability_ratio", "Forecast probability of precipitation (0-1).", 0.01),
+            ("wind_gusts_10m", "wind_gust_meters_per_second", "Forecast wind gusts, metres per second.", 1)):
+        for i, v in enumerate(hourly.get(field) or []):
+            m.add("weather_forecast_hourly_" + name, scaled(v, factor), {"hours_ahead": str(i)},
+                  help_ + " hours_ahead 0 is the current hour.")
+
+    daily = data.get("daily") or {}
+    off = data.get("utc_offset_seconds")
+    for field, name, help_, factor in (
+            ("temperature_2m_max", "temperature_max_celsius", "Forecast maximum temperature of the day, degrees Celsius.", 1),
+            ("temperature_2m_min", "temperature_min_celsius", "Forecast minimum temperature of the day, degrees Celsius.", 1),
+            ("precipitation_sum", "precipitation_mm", "Forecast precipitation of the day, mm.", 1),
+            ("precipitation_probability_max", "precipitation_probability_ratio", "Highest hourly probability of precipitation of the day (0-1).", 0.01),
+            ("wind_speed_10m_max", "wind_speed_max_meters_per_second", "Forecast maximum wind speed of the day, metres per second.", 1),
+            ("wind_gusts_10m_max", "wind_gust_max_meters_per_second", "Forecast maximum wind gusts of the day, metres per second.", 1),
+            ("uv_index_max", "uv_index_max", "Forecast maximum UV index of the day.", 1),
+            ("weather_code", "code", "Forecast WMO weather code of the day.", 1),
+            ("daylight_duration", "daylight_seconds", "Daylight duration, seconds.", 1)):
+        for i, v in enumerate(daily.get(field) or []):
+            m.add("weather_forecast_daily_" + name, scaled(v, factor), {"day": str(i)}, help_ + " day 0 is today.")
+    for field, name in (("sunrise", "sunrise"), ("sunset", "sunset")):
+        for i, v in enumerate(daily.get(field) or []):
+            m.add(f"weather_{name}_timestamp_seconds", local_ts(v, off), {"day": str(i)},
+                  f"Time of {name}, Unix seconds; day 0 is today.")
+
+
+def build_air_quality(m, data):
+    cur = data.get("current") or {}
+    m.add("weather_air_quality_index", cur.get("european_aqi"), {"scale": "european"},
+          "Air quality index (European AQI: 0-20 good ... 100+ extremely poor).")
+    for field, what in (("pm10", "PM10"), ("pm2_5", "PM2.5"), ("dust", "Saharan dust"), ("ozone", "Ozone"),
+                        ("nitrogen_dioxide", "Nitrogen dioxide")):
+        m.add(f"weather_air_{field}_micrograms_per_cubic_meter", cur.get(field), None,
+              f"{what} near the ground, micrograms per cubic metre (model).")
+    m.add("weather_air_aerosol_optical_depth", cur.get("aerosol_optical_depth"), None,
+          "Aerosol optical depth at 550 nm (haze, dust in the whole air column).")
+
+
+def relative_humidity(temp, dew):
+    """From temperature and dew point, Magnus formula (0-1)."""
+    if temp is None or dew is None:
+        return None
+    a, b = 17.625, 243.04
+    return round(min(1.0, math.exp(a * dew / (b + dew) - a * temp / (b + temp))), 4)
+
+
+def metar_visibility(report):
+    """Visibility in metres: the 4-digit group of an ICAO METAR (9999 = 10 km or more), CAVOK, or
+    the statute miles of the aviationweather.gov JSON ('6+' = 6 or more)."""
+    raw = str(report.get("rawOb") or "")
+    if " CAVOK " in f" {raw} ":
+        return 10000.0
+    tokens = raw.split()
+    for tok in tokens[3:]:  # after METAR, station, time
+        if re.fullmatch(r"\d{4}", tok):
+            return 10000.0 if tok == "9999" else float(tok)
+        if tok in ("RMK", "TEMPO", "BECMG", "NOSIG"):
+            break
+    v = number(str(report.get("visib") or "").rstrip("+"))
+    return None if v is None else round(v * STATUTE_MILE)
+
+
+def build_metar(m, reports):
+    if not isinstance(reports, list) or not reports:
+        raise ValueError(f"no METAR for {METAR_STATION}")
+    r = max(reports, key=lambda x: number(x.get("obsTime")) or 0)
+    st = {"source": "station"}
+    temp, dew = number(r.get("temp")), number(r.get("dewp"))
+    m.add("weather_temperature_celsius", temp, st, H["temperature"])
+    m.add("weather_dew_point_celsius", dew, st, H["dew_point"])
+    m.add("weather_relative_humidity_ratio", relative_humidity(temp, dew), st, H["humidity"])
+    m.add("weather_pressure_msl_hpa", r.get("altim"), st, H["pressure"])
+    m.add("weather_wind_speed_meters_per_second", scaled(r.get("wspd"), KNOT), st, H["wind"])
+    m.add("weather_wind_gust_meters_per_second", scaled(r.get("wgst"), KNOT), st, H["gust"])
+    m.add("weather_wind_direction_degrees", r.get("wdir"), st, H["direction"])  # "VRB" is skipped
+    clouds = [c for c in r.get("clouds") or [] if isinstance(c, dict)]
+    oktas = max([OKTAS.get(str(c.get("cover")).upper(), 0) for c in clouds] or [OKTAS.get(str(r.get("cover")).upper(), 0)])
+    m.add("weather_cloud_cover_ratio", oktas / 8, st, H["clouds"])
+    ceiling = [number(c.get("base")) for c in clouds if str(c.get("cover")).upper() in ("BKN", "OVC", "OVX")]
+    ceiling = [c for c in ceiling if c is not None]
+    if ceiling:
+        m.add("weather_cloud_ceiling_meters", round(min(ceiling) * FOOT), st,
+              "Height of the lowest broken or overcast cloud layer, metres (absent = no ceiling).")
+    m.add("weather_visibility_meters", metar_visibility(r), st, "Visibility, metres (10000 = 10 km or more).")
+    m.add("weather_observation_timestamp_seconds", r.get("obsTime"), st, "Time the current values are valid for.")
+    m.add("weather_metar_info", 1, {"station": str(r.get("icaoId") or METAR_STATION), "name": str(r.get("name") or ""),
+                                    "weather": str(r.get("wxString") or ""), "raw": str(r.get("rawOb") or "")},
+          "The latest METAR report; weather is the present-weather group (RA rain, TS thunderstorm, ...).")
+
+
+def build_official(m, data, now=None):
+    city = (data or {}).get("city") or {}
+    fc = city.get("forecast") or {}
+    days = fc.get("forecastDay")
+    if not isinstance(days, list):
+        raise ValueError("unexpected response: no forecastDay list")
+    tz = timezone.utc
+    match = re.fullmatch(r"([+-])(\d\d)(\d\d)", str(city.get("timeZone") or ""))
+    if match:
+        sign = -1 if match.group(1) == "-" else 1
+        tz = timezone(sign * timedelta(hours=int(match.group(2)), minutes=int(match.group(3))))
+    try:
+        issued = datetime.strptime(fc.get("issueDate") or "", "%Y-%m-%d %H:%M:%S").replace(tzinfo=tz).timestamp()
+    except ValueError:
+        issued = None
+    m.add("weather_official_forecast_issued_timestamp_seconds", issued, None,
+          "When the national weather service issued the official forecast.")
+    today = datetime.fromtimestamp(time.time() if now is None else now, tz).date()
+    for d in days:
+        try:
+            date = datetime.strptime(d.get("forecastDate") or "", "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        day = (date - today).days
+        if day < 0:
+            continue
+        labels = {"day": str(day)}
+        m.add("weather_official_forecast_temperature_max_celsius", d.get("maxTemp"), labels,
+              "Official forecast maximum temperature, degrees Celsius; day 0 is today.")
+        m.add("weather_official_forecast_temperature_min_celsius", d.get("minTemp"), labels,
+              "Official forecast minimum temperature, degrees Celsius; day 0 is today.")
+        m.add("weather_official_forecast_info", 1, dict(labels, date=date.isoformat(), weather=str(d.get("weather") or ""),
+                                                        station=str(city.get("stationName") or city.get("cityName") or "")),
+              "Official forecast of the national weather service (through WMO World Weather).")
+
+
+A = "{http://www.w3.org/2005/Atom}"
+CAP = "{urn:oasis:names:tc:emergency:cap:1.2}"
+
+
+def parse_time(text):
+    try:
+        return datetime.fromisoformat(str(text).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def warning_level_type(title, severity):
+    """'Yellow Rain Warning issued for ...' -> ('yellow', 'rain'); falls back to the CAP severity."""
+    m = re.match(r"\s*(yellow|orange|red)\s+(.+?)\s+warning\b", title or "", re.I)
+    if m:
+        return m.group(1).lower(), m.group(2).lower()
+    level = {1: "yellow", 2: "orange", 3: "red"}.get(SEVERITY_LEVELS.get((severity or "").lower()), "yellow")
+    return level, ""
+
+
+def build_warnings(m, xml_text, now=None):
+    now = time.time() if now is None else now
+    root = ET.fromstring(xml_text)
+    if root.tag != A + "feed":
+        raise ValueError("unexpected response: not an Atom feed")
+    top = 0
+    for e in root.findall(A + "entry"):
+        area = html.unescape(html.unescape(e.findtext(CAP + "areaDesc") or "")).strip()
+        if METEOALARM_AREAS and area.lower() not in METEOALARM_AREAS:
+            continue
+        if (e.findtext(CAP + "message_type") or "Alert") == "Cancel" or (e.findtext(CAP + "status") or "Actual") != "Actual":
+            continue
+        onset = parse_time(e.findtext(CAP + "onset") or e.findtext(CAP + "effective"))
+        expires = parse_time(e.findtext(CAP + "expires"))
+        if expires is not None and expires <= now:
+            continue
+        level, kind = warning_level_type(html.unescape(e.findtext(A + "title") or ""), e.findtext(CAP + "severity"))
+        active = onset is None or onset <= now
+        labels = {"area": area, "level": level, "type": kind}
+        m.add("weather_warning", 1 if active else 0, labels,
+              "Official weather warning (MeteoAlarm): 1 in force now, 0 announced for later.")
+        m.add("weather_warning_onset_timestamp_seconds", onset, labels, "When the warning starts.")
+        m.add("weather_warning_expires_timestamp_seconds", expires, labels, "When the warning ends.")
+        if active:
+            top = max(top, LEVELS[level])
+    m.add("weather_warning_max_level", top, None,
+          "Highest warning level in force: 0 none, 1 yellow, 2 orange, 3 red.")
+
+
+# --- Sources ----------------------------------------------------------------------------------
+def http_get(url, accept="application/json"):
+    req = urllib.request.Request(url, headers={"User-Agent": f"weather-exporter/{__version__} (+https://github.com/sergesvalov/exporters)",
+                                               "Accept": accept})
+    with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
+        return resp.read().decode("utf-8")
+
+
+def forecast_url():
+    return FORECAST_URL + "?" + urllib.parse.urlencode({
+        "latitude": LATITUDE, "longitude": LONGITUDE, "timezone": TIMEZONE, "wind_speed_unit": "ms",
+        "forecast_days": FORECAST_DAYS, "forecast_hours": FORECAST_HOURS,
+        "current": "temperature_2m,relative_humidity_2m,apparent_temperature,dew_point_2m,precipitation,weather_code,"
+                   "cloud_cover,pressure_msl,wind_speed_10m,wind_direction_10m,wind_gusts_10m,uv_index,is_day",
+        "hourly": "temperature_2m,precipitation_probability,precipitation,wind_gusts_10m",
+        "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max,"
+                 "wind_speed_10m_max,wind_gusts_10m_max,uv_index_max,sunrise,sunset,daylight_duration"})
+
+
+def air_quality_url():
+    return AIR_QUALITY_URL + "?" + urllib.parse.urlencode({
+        "latitude": LATITUDE, "longitude": LONGITUDE, "timezone": TIMEZONE,
+        "current": "european_aqi,pm10,pm2_5,dust,ozone,nitrogen_dioxide,aerosol_optical_depth"})
+
+
+def sources():
+    """name -> (fetch() -> raw data, build(metrics, data)) for the enabled sources."""
+    out = {"forecast": (lambda: json.loads(http_get(forecast_url())), build_forecast)}
+    if AIR_QUALITY:
+        out["air_quality"] = (lambda: json.loads(http_get(air_quality_url())), build_air_quality)
+    if METAR_STATION:
+        out["metar"] = (lambda: json.loads(http_get(METAR_URL + "?" + urllib.parse.urlencode(
+            {"ids": METAR_STATION, "format": "json"})) or "[]"), build_metar)
+    if WMO_CITY_ID:
+        out["official"] = (lambda: json.loads(http_get(WMO_URL.format(urllib.parse.quote(WMO_CITY_ID)))), build_official)
+    if METEOALARM_COUNTRY:
+        out["warnings"] = (lambda: http_get(METEOALARM_URL.format(urllib.parse.quote(METEOALARM_COUNTRY)),
+                                            "application/atom+xml"), build_warnings)
+    return out
+
+
+class Source:
+    def __init__(self, name, fetch, build, interval):
+        self.name, self.fetch, self.build = name, fetch, build
+        self.interval = max(60, int(interval))
+        self.snapshot, self.lines, self.meta = "", [], {}
+        self.ok, self.success_at, self.next_at, self.errors, self.duration = False, None, 0.0, 0, 0.0
+
+    def fresh(self, now):
+        return self.success_at is not None and now - self.success_at < 3 * self.interval
+
+
+class Poller:
+    def __init__(self, source_map=None, clock=time.time):
+        source_map = sources() if source_map is None else source_map
+        self.sources = [Source(n, f, b, INTERVALS.get(n, 900)) for n, (f, b) in source_map.items()]
+        self.clock = clock
+        self.lock = threading.Lock()
+
+    def poll(self, src):
+        now = self.clock()
+        started = time.monotonic()
+        try:
+            m = Metrics({"location": LOCATION_NAME})
+            src.build(m, src.fetch())
+            with self.lock:
+                src.lines, src.meta = m.lines, m.meta
+                src.ok, src.success_at, src.next_at = True, now, now + src.interval
+        except Exception as e:  # network, HTTP or format errors: keep the last good data for a while
+            with self.lock:
+                src.ok, src.next_at = False, now + min(src.interval, RETRY_SECONDS)
+                src.errors += 1
+            log(f"{src.name} failed: {type(e).__name__}: {e}")
+        finally:
+            src.duration = time.monotonic() - started
+
+    def poll_due(self):
+        for src in self.sources:
+            if self.clock() >= src.next_at:
+                self.poll(src)
+
+    def run(self):
+        while True:
+            self.poll_due()
+            time.sleep(5)
+
+    def healthy(self):
+        now = self.clock()
+        return any(s.name == "forecast" and s.fresh(now) for s in self.sources)
+
+    def metrics(self):
+        now = self.clock()
+        status = Metrics({"location": LOCATION_NAME})
+        merged = Metrics()
+        with self.lock:
+            status.add("weather_up", 1 if self.healthy() else 0, None,
+                       "1 while the forecast (Open-Meteo) was read successfully within three intervals.")
+            for s in self.sources:
+                lab = {"source": s.name}
+                status.add("weather_source_up", 1 if s.ok else 0, lab, "1 if the last poll of the source succeeded.")
+                status.add("weather_source_last_success_timestamp_seconds",
+                           None if s.success_at is None else round(s.success_at), lab, "Time of the last successful poll.")
+                status.add("weather_source_errors_total", s.errors, lab, "Failed polls since start.", "counter")
+                status.add("weather_source_poll_duration_seconds", round(s.duration, 3), lab, "Duration of the last poll.")
+                status.add("weather_source_interval_seconds", s.interval, lab, "Configured poll interval.")
+                if s.fresh(now):
+                    merged.lines += s.lines
+                    for k, v in s.meta.items():
+                        merged.meta.setdefault(k, v)
+        return status.render() + merged.render(), self.healthy()
+
+
+def make_handler(poller):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.startswith("/metrics"):
+                self._send(200, poller.metrics()[0], "text/plain; version=0.0.4; charset=utf-8")
+            elif self.path.startswith("/health"):
+                ok = poller.healthy()
+                self._send(200 if ok else 503, "ok\n" if ok else "forecast not read recently\n", "text/plain")
+            else:
+                self._send(404, "see /metrics\n", "text/plain")
+
+        def _send(self, code, body, ctype):
+            data = body.encode()
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    return Handler
+
+
+def main():
+    poller = Poller()
+    log(f"weather exporter {__version__}: {LOCATION_NAME} ({LATITUDE}, {LONGITUDE}), sources "
+        + ", ".join(f"{s.name} every {s.interval}s" for s in poller.sources)
+        + f", listening on {LISTEN_ADDRESS}:{PORT}")
+    threading.Thread(target=poller.run, daemon=True).start()
+    ThreadingHTTPServer((LISTEN_ADDRESS, PORT), make_handler(poller)).serve_forever()
+
+
+if __name__ == "__main__":
+    main()
