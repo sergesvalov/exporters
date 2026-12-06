@@ -147,6 +147,20 @@ Data is one `getValue` request for the xpaths of all enabled blocks. API quirks 
 exporter: the JSON sometimes has trailing commas (`,}`); the client list keeps stale entries for
 both bands (only `Active` ones are exported); many devices have no name in the host table.
 
+## Grafana dashboard
+
+[`grafana/sagemcom-router.json`](grafana/sagemcom-router.json), "Router and Wi-Fi (Sagemcom)": internet and fibre line, router health, Wi-Fi clients and their signal, weak and unstable devices, new devices, LAN ports, radios and neighboring networks.
+
+Import it in Grafana: **Dashboards → New → Import → Upload dashboard JSON file**, then pick your
+Prometheus data source. Or download it directly:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/sergesvalov/exporters/main/sagemcom-router-exporter/grafana/sagemcom-router.json
+```
+
+The data source is a dashboard variable, so the file also works as is with Grafana file
+provisioning. The `Device` variable selects the devices for the per-device panels (All by default).
+
 ## Prometheus
 
 ```yaml

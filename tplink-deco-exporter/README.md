@@ -93,6 +93,20 @@ exporter switches to `http://` for that Deco.
    `device?form=device_list`, `network?form=performance`, `wireless?form=wlan` and
    `client?form=client_list` for each Deco.
 
+## Grafana dashboard
+
+[`grafana/tplink-deco.json`](grafana/tplink-deco.json), "TP-Link Deco (Wi-Fi mesh)": mesh nodes and satellite links, channels, clients per Deco and band, traffic, and for selected devices which Deco and band they were on over time.
+
+Import it in Grafana: **Dashboards → New → Import → Upload dashboard JSON file**, then pick your
+Prometheus data source. Or download it directly:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/sergesvalov/exporters/main/tplink-deco-exporter/grafana/tplink-deco.json
+```
+
+The data source is a dashboard variable, so the file also works as is with Grafana file
+provisioning. The `Device` variable selects the devices for the per-device panels (All by default).
+
 ## Prometheus
 
 ```yaml
