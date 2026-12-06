@@ -8,11 +8,13 @@ panels with similar queries.
 |--------|--------|
 | `sagemcom_router.py` | `sagemcom-router-exporter/grafana/sagemcom-router.json` |
 | `tplink_deco.py` | `tplink-deco-exporter/grafana/tplink-deco.json` |
+| `cyprus_dams.py` | `cyprus-dams-exporter/grafana/cyprus-dams.json` |
 | `dashgen.py` | shared helpers: panel builders, thresholds, variables, `save()` |
 
 ```sh
 python tools/grafana/sagemcom_router.py
 python tools/grafana/tplink_deco.py
+python tools/grafana/cyprus_dams.py
 ```
 
 Standard library only, Python 3.8+. Pass a path as the first argument to write somewhere else.

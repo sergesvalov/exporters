@@ -7,6 +7,8 @@ Data comes from the public [fragmata.info](https://fragmata.info) API
 (`https://fragmata.info/api/v1/reservoirs`), which republishes the daily reservoir report of the
 Cyprus Water Development Department.
 
+Only the Python standard library is used, so the image is plain `python:3.15-alpine`.
+
 > **The data changes only about once a day.** The exporter therefore does not call the API on
 > every scrape: it loads the report on the first scrape and then refreshes it at 04:00 and 19:00
 > Cyprus time (`REFRESH_TIMES`). Between those times Prometheus keeps getting the same values; this
@@ -15,51 +17,43 @@ Cyprus Water Development Department.
 
 ## Run
 
-With Docker Compose:
+Every setting is optional: copy `.env.example` to `.env` to change the regions, reservoirs or
+refresh times, then start:
 
 ```sh
 docker compose up -d --build
-curl -s localhost:9877/metrics | grep cyprus_
+curl -s localhost:9877/metrics | grep ^cyprus_
 ```
 
-With Docker:
+Without Docker (Python 3.10+; on Windows also `pip install tzdata` for the time zones):
 
 ```sh
-docker build -t cyprus-dams-exporter .
-docker run -d --name cyprus-dams-exporter -p 9877:9877 -e REGIONS=Paphos cyprus-dams-exporter
+REGIONS=Paphos python cyprus_dams_exporter.py
 ```
-
-Without Docker (Python 3.10+):
-
-```sh
-pip install -r requirements.txt
-python cyprus_dams_exporter.py
-```
-
-The image is built from `python:3.12-slim`, so it also runs on ARM boards such as a Raspberry Pi.
 
 ## Configuration
 
-All settings are environment variables.
+All settings are environment variables. They can also come from a JSON file named by
+`CONFIG_FILE`, with the same names in lower case (`regions`, `reservoirs` and `refresh_times` as
+lists, ...); environment variables win.
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
-| `PORT` | `9877` | Port of the `/metrics` endpoint. |
+| `PORT` | `9877` | Port of `/metrics` and `/health`. |
 | `LISTEN_ADDRESS` | `0.0.0.0` | Address to listen on. |
 | `REGIONS` | empty (all) | Comma-separated regions to export, case-insensitive: `Paphos`, `Southern Conveyor`, `Nicosia`, `Chrysochou`, `Recharge/Other`. |
 | `RESERVOIRS` | empty (all) | Comma-separated reservoir names to export, case-insensitive, for example `Kouris,Asprokremmos`. Combined with `REGIONS` when both are set. |
 | `REFRESH_TIMES` | `04:00,19:00` | Local times (`HH:MM`, comma-separated) at which the data is refreshed. |
 | `REFRESH_TIMEZONE` | `Asia/Nicosia` | Time zone of `REFRESH_TIMES`. |
-| `RETRY_SECONDS` | `600` | After a failed refresh, retry this often until it succeeds. |
+| `RETRY_SECONDS` | `600` | After a failed refresh, retry this often (minimum 60) until it succeeds. |
 | `REQUEST_TIMEOUT` | `15` | API request timeout, seconds. |
 | `FRAGMATA_URL` | `https://fragmata.info/api/v1/reservoirs` | API endpoint. |
-| `LOG_LEVEL` | `INFO` | Python log level. |
 
-The refresh runs on the first scrape after a scheduled time, so with the usual scrape interval
-it happens within a few minutes of it; however often Prometheus scrapes, the API is called only
-then. If a refresh fails, the exporter keeps serving the last good data, sets `cyprus_dams_up`
-to 0 and retries every `RETRY_SECONDS`, so graphs have no gaps during API outages and alerts can
-still fire.
+The report is loaded when the exporter starts and then at `REFRESH_TIMES`; however often
+Prometheus scrapes, the API is called only then. If a refresh fails, the exporter keeps serving
+the last good data, sets `cyprus_dams_up` to 0 and retries every `RETRY_SECONDS`, but never later
+than the next scheduled time, so graphs have no gaps during API outages and alerts can still fire.
+`/health` returns 200 while the last refresh succeeded.
 
 ## Metrics
 
@@ -83,20 +77,36 @@ Exporter metrics:
 | Metric | Meaning |
 |--------|---------|
 | `cyprus_dams_up` | 1 if the last API refresh succeeded, 0 otherwise. |
+| `cyprus_dams_refresh_errors_total` | Failed API refreshes since start. |
 | `cyprus_dams_last_success_timestamp_seconds` | Unix time of the last successful refresh. |
 | `cyprus_dams_refresh_duration_seconds` | Duration of the last refresh. |
 | `cyprus_dams_next_refresh_timestamp_seconds` | Unix time of the next refresh (scheduled, or a retry after a failure). |
 | `cyprus_dams_report_timestamp_seconds` | Date of the published report (00:00 UTC of that day). |
 | `cyprus_dams_reservoirs` | Number of reservoirs exported after filtering. |
 
+## Grafana dashboard
+
+[`grafana/cyprus-dams.json`](grafana/cyprus-dams.json), "Cyprus reservoirs": report age, total fill now and on the same day last year, inflow, the fill level and restriction forecast of every reservoir, and history against last year.
+
+Import it in Grafana: **Dashboards → New → Import → Upload dashboard JSON file**, then pick your
+Prometheus data source. Or download it directly:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/sergesvalov/exporters/main/cyprus-dams-exporter/grafana/cyprus-dams.json
+```
+
+The data source is a dashboard variable, so the file also works as is with Grafana file
+provisioning. The `Region` variable filters the reservoirs (All by default).
+
 ## Prometheus
 
-The data changes about once a day, so a long scrape interval is enough:
+The data changes about once a day, so a long scrape interval is enough (keep it under 5 minutes,
+Prometheus's staleness window, or graphs get gaps):
 
 ```yaml
 scrape_configs:
   - job_name: cyprus-dams
-    scrape_interval: 5m
+    scrape_interval: 2m
     static_configs:
       - targets: ["cyprus-dams-exporter:9877"]
 ```
@@ -142,7 +152,6 @@ groups:
 ## Tests
 
 ```sh
-pip install -r requirements.txt
 python -m unittest discover -s tests -v
 ```
 

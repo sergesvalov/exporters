@@ -122,6 +122,39 @@ class SessionTest(unittest.TestCase):
         self.assertTrue(url.startswith("http://192.168.1.2/cgi-bin/luci/;stok=abc/admin/device"))
         self.assertEqual(sign, f"h={md5}&s={100 + len(data)}")
 
+    def test_login_follows_api_to_other_scheme(self):
+        cases = [
+            ("http", urllib.error.HTTPError("http://192.168.1.2/x", 307, "Temporary Redirect",
+                                            {"Location": "https://192.168.1.2/x"}, None), "https"),
+            ("https", urllib.error.URLError(ConnectionRefusedError(111, "refused")), "http"),
+        ]
+        for scheme, error, expected in cases:
+            session = dx.DecoSession("192.168.1.2", "secret", scheme=scheme)
+            urls = []
+
+            def post(url, body, error=error):
+                urls.append(url)
+                if len(urls) == 1:
+                    raise error
+                raise RuntimeError("stop after the retried keys request")
+
+            session._post = post
+            with mock.patch.object(dx, "log"), self.assertRaisesRegex(RuntimeError, "stop after"):
+                session.login()
+            self.assertEqual(session.scheme, expected)
+            self.assertTrue(urls[1].startswith(expected + "://192.168.1.2/"), urls)
+
+    def test_login_other_http_errors_are_not_a_move(self):
+        session = dx.DecoSession("192.168.1.2", "secret", scheme="http")
+
+        def post(url, body):
+            raise urllib.error.HTTPError(url, 307, "Temporary Redirect", {"Location": "http://192.168.1.2/y"}, None)
+
+        session._post = post
+        with self.assertRaises(urllib.error.HTTPError):
+            session.login()
+        self.assertEqual(session.scheme, "http")
+
     def test_api_error_raises(self):
         session = self.make_session(error_code=-5002)
         with self.assertRaisesRegex(dx.DecoError, "-5002"):

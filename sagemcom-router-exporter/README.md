@@ -9,7 +9,7 @@ same one its settings page uses, and exports:
 * the router itself: uptime, memory, load, LAN ports;
 * devices on the network: when each one appeared and disappeared, new devices.
 
-Only the Python standard library is used, so the image is plain `python:3.13-alpine`.
+Only the Python standard library is used, so the image is plain `python:3.15-alpine`.
 
 ## Run
 

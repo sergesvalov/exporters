@@ -1,3 +1,4 @@
+# Settings come from .env (copy .env.example); all are optional. .env stays out of git.
 services:
   cyprus-dams-exporter:
     # Built here by default; a CI deploy sets IMAGE to the image pushed to the registry.
@@ -6,11 +7,10 @@ services:
     container_name: cyprus-dams-exporter
     restart: unless-stopped
     ports:
-      - "9877:9877"
+      - "${PORT:-9877}:${PORT:-9877}"
     environment:
-      # Leave empty to export all reservoirs; values are case-insensitive, comma-separated.
-      - REGIONS=
-      - RESERVOIRS=
-      # The report is published about once a day: refresh at these local times (HH:MM, comma-separated).
-      - REFRESH_TIMES=04:00,19:00
-      - REFRESH_TIMEZONE=Asia/Nicosia
+      - PORT=${PORT:-9877}
+      - REGIONS=${REGIONS:-}
+      - RESERVOIRS=${RESERVOIRS:-}
+      - REFRESH_TIMES=${REFRESH_TIMES:-04:00,19:00}
+      - REFRESH_TIMEZONE=${REFRESH_TIMEZONE:-Asia/Nicosia}

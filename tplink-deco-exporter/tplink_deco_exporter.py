@@ -170,7 +170,9 @@ class DecoSession:
     def __init__(self, host, password, scheme="https", timeout=30):
         # a busy master answers single requests in up to ~16 s (median ~3 s), hence the generous timeout
         self.host, self.password, self.timeout = host, password, timeout
-        self.scheme = scheme  # firmware 1.5.0 serves the API on plain HTTP only (443 closed)
+        # The API has moved between schemes across firmware updates (1.5.0: plain HTTP only, 443 closed;
+        # later back to HTTPS, HTTP answering 307), so login() follows it to the other one.
+        self.scheme = scheme
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE  # self-signed certificate on every Deco
@@ -190,13 +192,25 @@ class DecoSession:
     def base(self):
         return f"{self.scheme}://{self.host}/cgi-bin/luci/;stok="
 
+    def _moved(self, e):
+        """The other scheme, if `e` says the API is served there: port refused, or a redirect to it."""
+        other = "http" if self.scheme == "https" else "https"
+        if isinstance(e, urllib.error.HTTPError):  # urllib does not follow redirects of a POST
+            location = (e.headers or {}).get("Location") or ""
+            return other if e.code in (301, 302, 303, 307, 308) and location.startswith(other + "://") else None
+        if isinstance(e, urllib.error.URLError) and isinstance(e.reason, ConnectionRefusedError):
+            return other
+        return None
+
     def login(self):
         try:
             pw_key = self._post(self.base + "/login?form=keys", '{"operation":"read"}')["result"]["password"]
-        except urllib.error.URLError as e:  # port refused: the firmware moved the API to the other scheme
-            if not isinstance(e.reason, ConnectionRefusedError):
+        except urllib.error.URLError as e:
+            other = self._moved(e)
+            if not other:
                 raise
-            self.scheme = "http" if self.scheme == "https" else "https"
+            log(f"deco {self.host}: API moved from {self.scheme} to {other}")
+            self.scheme = other
             pw_key = self._post(self.base + "/login?form=keys", '{"operation":"read"}')["result"]["password"]
         auth = self._post(self.base + "/login?form=auth", '{"operation":"read"}')["result"]
         self.sign_n, self.sign_e = auth["key"][0], auth["key"][1]

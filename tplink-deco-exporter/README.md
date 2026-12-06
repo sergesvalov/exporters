@@ -6,7 +6,7 @@ which band, how a satellite is linked to the main Deco, the Wi-Fi channels and t
 them. Works with the Deco in router or access-point mode.
 
 Only the Python standard library is used (AES is implemented in the exporter and checked against
-FIPS-197), so the image is plain `python:3.13-alpine`.
+FIPS-197), so the image is plain `python:3.15-alpine`.
 
 ## Run
 
@@ -81,8 +81,9 @@ the channels from it, and the tests check that no password reaches `/metrics`.
 ## How it talks to the Deco
 
 The same API as the Deco web page, `https://<deco>/cgi-bin/luci/;stok=<token>/<path>` with a
-self-signed certificate. Firmware 1.5.0 serves it on plain HTTP only; when HTTPS is refused the
-exporter switches to `http://` for that Deco.
+self-signed certificate. Firmware updates have moved it between schemes: 1.5.0 served it on plain
+HTTP only, a later update moved it back to HTTPS with HTTP answering `307`. When one scheme is
+refused or redirects to the other, the exporter switches to the other for that Deco and remembers it.
 
 1. `login?form=keys` gives the RSA key for the password, `login?form=auth` the RSA key for request
    signatures and a sequence number.
