@@ -102,6 +102,7 @@ AIR_QUALITY_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
 METAR_URL = "https://aviationweather.gov/api/data/metar"
 WMO_URL = "https://worldweather.wmo.int/en/json/{}_en.json"
 METEOALARM_URL = "https://feeds.meteoalarm.org/feeds/meteoalarm-legacy-atom-{}"
+FEED_ACCEPT = "application/atom+xml, application/xml;q=0.9, */*;q=0.8"
 
 KNOT = 0.514444  # m/s
 FOOT = 0.3048  # m
@@ -420,8 +421,9 @@ def sources():
     if WMO_CITY_ID:
         out["official"] = (lambda: json.loads(http_get(WMO_URL.format(urllib.parse.quote(WMO_CITY_ID)))), build_official)
     if METEOALARM_COUNTRY:
+        # MeteoAlarm answers 406 to a bare "application/atom+xml" or "application/xml"
         out["warnings"] = (lambda: http_get(METEOALARM_URL.format(urllib.parse.quote(METEOALARM_COUNTRY)),
-                                            "application/atom+xml"), build_warnings)
+                                            FEED_ACCEPT), build_warnings)
     return out
 
 

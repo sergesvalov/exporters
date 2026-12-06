@@ -3,6 +3,7 @@ import os
 import sys
 import threading
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.request
 from contextlib import redirect_stdout
@@ -200,6 +201,13 @@ class HttpTest(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_warnings_request_accepts_any_type(self):
+        seen = []
+        with unittest.mock.patch.object(wx, "http_get", lambda url, accept="": seen.append((url, accept)) or WARNINGS):
+            wx.sources()["warnings"][0]()
+        self.assertTrue(seen[0][0].endswith("meteoalarm-legacy-atom-cyprus"))
+        self.assertIn("*/*", seen[0][1], "MeteoAlarm answers 406 to atom+xml alone")
 
     def test_source_urls(self):
         self.assertIn("wind_speed_unit=ms", wx.forecast_url())
