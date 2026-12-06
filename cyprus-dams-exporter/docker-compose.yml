@@ -1,0 +1,16 @@
+services:
+  cyprus-dams-exporter:
+    # Built here by default; a CI deploy sets IMAGE to the image pushed to the registry.
+    image: ${IMAGE:-cyprus-dams-exporter}
+    build: .
+    container_name: cyprus-dams-exporter
+    restart: unless-stopped
+    ports:
+      - "9877:9877"
+    environment:
+      # Leave empty to export all reservoirs; values are case-insensitive, comma-separated.
+      - REGIONS=
+      - RESERVOIRS=
+      # The report is published about once a day: refresh at these local times (HH:MM, comma-separated).
+      - REFRESH_TIMES=04:00,19:00
+      - REFRESH_TIMEZONE=Asia/Nicosia

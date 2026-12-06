@@ -1,0 +1,33 @@
+# Settings come from .env (copy .env.example) and the login from router.env (copy
+# router.env.example). Both files stay out of git.
+services:
+  sagemcom-router-exporter:
+    # Built here by default; a CI deploy sets IMAGE to the image pushed to the registry.
+    image: ${IMAGE:-sagemcom-router-exporter}
+    build: .
+    container_name: sagemcom-router-exporter
+    restart: unless-stopped
+    ports:
+      - "${PORT:-9871}:${PORT:-9871}"
+    environment:
+      - ROUTER_URL=${ROUTER_URL:?set ROUTER_URL in .env, see .env.example}
+      - PORT=${PORT:-9871}
+      - POLL_SECONDS=${POLL_SECONDS:-120}
+      - COLLECT=${COLLECT:-}
+      - WAN_INTERFACE=${WAN_INTERFACE:-IP_DATA}
+      - NEIGHBOR_SCAN_AT=${NEIGHBOR_SCAN_AT:-}
+      - HOST_NAMES=${HOST_NAMES:-}
+      - CREDENTIALS_FILE=/run/secrets/router
+    secrets:
+      - router
+    volumes:
+      - router-data:/data
+      # Local time for NEIGHBOR_SCAN_AT (Linux hosts).
+      - /etc/localtime:/etc/localtime:ro
+
+secrets:
+  router:
+    file: ./router.env
+
+volumes:
+  router-data:

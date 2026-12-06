@@ -1,0 +1,23 @@
+# Settings come from .env (copy .env.example) and the password from deco.env (copy
+# deco.env.example). Both files stay out of git.
+services:
+  tplink-deco-exporter:
+    # Built here by default; a CI deploy sets IMAGE to the image pushed to the registry.
+    image: ${IMAGE:-tplink-deco-exporter}
+    build: .
+    container_name: tplink-deco-exporter
+    restart: unless-stopped
+    ports:
+      - "${PORT:-9872}:${PORT:-9872}"
+    environment:
+      - DECO_HOSTS=${DECO_HOSTS:?set DECO_HOSTS in .env, see .env.example}
+      - PORT=${PORT:-9872}
+      - POLL_SECONDS=${POLL_SECONDS:-120}
+      - HOST_NAMES=${HOST_NAMES:-}
+      - CREDENTIALS_FILE=/run/secrets/deco
+    secrets:
+      - deco
+
+secrets:
+  deco:
+    file: ./deco.env

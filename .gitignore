@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+# Credentials files of the exporters (router.env, deco.env); the *.env.example templates stay.
+*.env
+!*.env.example

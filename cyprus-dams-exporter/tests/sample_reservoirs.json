@@ -1,0 +1,95 @@
+{
+  "dataset": "04-DEC-2026",
+  "reportDate": "04-DEC-2026",
+  "count": 4,
+  "reservoirs": [
+    {
+      "name": "Kouris",
+      "region": "Southern Conveyor",
+      "capacity": 115,
+      "storageMCM": 41.595,
+      "storagePercent": 36.2,
+      "lastYearMCM": 9.403,
+      "lastYearPercent": 8.2,
+      "inflowLast24h": 0.041,
+      "inflowSinceOctober": 2.217,
+      "maxStorageMCM": 48.267,
+      "maxStorageDate": "16/6",
+      "drainDate": "Not Restricted",
+      "forecast": {
+        "restrictionDate": "Not Restricted",
+        "droughtRestrictionDate": "Not Restricted",
+        "recoveryRestrictionDate": "Not Restricted",
+        "restrictionThresholdPct": 5,
+        "cyclePhase": "declining",
+        "confidence": "high"
+      }
+    },
+    {
+      "name": "Asprokremmos",
+      "region": "Paphos",
+      "capacity": 52.375,
+      "storageMCM": 18.077,
+      "storagePercent": 34.5,
+      "lastYearMCM": 4.14,
+      "lastYearPercent": 7.9,
+      "inflowLast24h": 0.015,
+      "inflowSinceOctober": 0.303,
+      "maxStorageMCM": 22.011,
+      "maxStorageDate": "29,5",
+      "drainDate": "Not Restricted",
+      "forecast": {
+        "restrictionDate": "Not Restricted",
+        "droughtRestrictionDate": "Not Restricted",
+        "recoveryRestrictionDate": "Not Restricted",
+        "restrictionThresholdPct": 5,
+        "cyclePhase": "declining",
+        "confidence": "high"
+      }
+    },
+    {
+      "name": "Kannaviou",
+      "region": "Paphos",
+      "capacity": 17.168,
+      "storageMCM": 6.815,
+      "storagePercent": 39.7,
+      "lastYearMCM": 1.687,
+      "lastYearPercent": 9.8,
+      "inflowLast24h": 0.014,
+      "inflowSinceOctober": 0.197,
+      "maxStorageMCM": 8.99,
+      "maxStorageDate": "28/5",
+      "drainDate": "Not Restricted",
+      "forecast": {
+        "restrictionDate": "Not Restricted",
+        "droughtRestrictionDate": "Not Restricted",
+        "recoveryRestrictionDate": "Not Restricted",
+        "restrictionThresholdPct": 5,
+        "cyclePhase": "declining",
+        "confidence": "high"
+      }
+    },
+    {
+      "name": "Mavrokolympos",
+      "region": "Paphos",
+      "capacity": 2.18,
+      "storageMCM": 0.85,
+      "storagePercent": 39,
+      "lastYearMCM": 0.126,
+      "lastYearPercent": 5.8,
+      "inflowLast24h": 0.001,
+      "inflowSinceOctober": 0.053,
+      "maxStorageMCM": 1.974,
+      "maxStorageDate": "24/4",
+      "drainDate": "Not Restricted",
+      "forecast": {
+        "restrictionDate": "Not Restricted",
+        "droughtRestrictionDate": "Not Restricted",
+        "recoveryRestrictionDate": "Not Restricted",
+        "restrictionThresholdPct": 5,
+        "cyclePhase": "declining",
+        "confidence": "high"
+      }
+    }
+  ]
+}

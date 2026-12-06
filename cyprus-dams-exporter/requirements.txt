@@ -1,0 +1,4 @@
+prometheus_client>=0.20,<1
+requests>=2.31,<3
+# time zone database for REFRESH_TIMEZONE where the OS has none (Windows, minimal images)
+tzdata>=2024.1

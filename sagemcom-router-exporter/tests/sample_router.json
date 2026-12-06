@@ -1,0 +1,130 @@
+{
+  "Device/DeviceInfo": {
+    "DeviceInfo": {
+      "ModelName": "TestBox",
+      "SoftwareVersion": "1.0.0",
+      "HardwareVersion": "A1",
+      "UpTime": 3600,
+      "RebootCount": 2,
+      "MemoryStatus": {"Total": 1024, "Free": 512},
+      "ProcessStatus": {"LoadAverage": {"Load1": 2.5, "Load5": 2.0, "Load15": 1.5}}
+    }
+  },
+  "Device/Hosts/Hosts": [
+    {
+      "PhysAddress": "02:00:00:00:00:01",
+      "IPAddress": "192.168.1.10",
+      "HostName": "02:00:00:00:00:01",
+      "UserHostName": "",
+      "InterfaceType": "Ethernet",
+      "Active": true,
+      "Layer1Interface": "Device/Ethernet/Interfaces/Interface[PHY1]",
+      "ActiveLastChange": "2026-12-01T10:00:00+0000"
+    },
+    {
+      "PhysAddress": "02:00:00:00:00:02",
+      "IPAddress": "192.168.1.20",
+      "HostName": "laptop",
+      "InterfaceType": "802.11",
+      "Active": true,
+      "Layer1Interface": "Device/WiFi/Radios/Radio[RADIO5G]",
+      "ActiveLastChange": "2026-12-01T11:00:00+0000"
+    }
+  ],
+  "Device/WiFi/Radios": [
+    {
+      "Alias": "RADIO2G4",
+      "SupportedFrequencyBands": "2.4GHz",
+      "Status": "UP",
+      "Channel": 1,
+      "ChannelsInUse": "1",
+      "OperatingChannelBandwidth": "20MHz",
+      "AutoChannelEnable": false,
+      "RadarDetections": 0,
+      "Stats": {"Noise": -90, "BytesSent": 100, "BytesReceived": 200}
+    },
+    {
+      "Alias": "RADIO5G",
+      "SupportedFrequencyBands": "5GHz",
+      "Status": "UP",
+      "Channel": 44,
+      "ChannelsInUse": "36,40,44,48",
+      "OperatingChannelBandwidth": "80MHz",
+      "AutoChannelEnable": false,
+      "RadarDetections": 0,
+      "Stats": {"Noise": -92, "BytesSent": 300, "BytesReceived": 400}
+    }
+  ],
+  "Device/WiFi/SSIDs": [
+    {"Alias": "WL5G", "SSID": "HomeWiFi", "LowerLayers": "Device/WiFi/Radios/Radio[RADIO5G]", "Enable": true}
+  ],
+  "Device/WiFi/AccessPoints": [
+    {
+      "SSIDReference": "Device/WiFi/SSIDs/SSID[WL5G]",
+      "AssociatedDevices": [
+        {
+          "MACAddress": "02:00:00:00:00:02",
+          "Active": true,
+          "SignalStrength": -60,
+          "LastDataDownlinkRate": 866000,
+          "LastDataUplinkRate": 433000,
+          "AssociationTime": "2026-12-01T11:00:00+0000",
+          "Stats": {"RetransCount": 5, "FailedRetransCount": 0, "PacketsSent": 1000, "PacketsReceived": 900}
+        },
+        {"MACAddress": "02:00:00:00:00:03", "Active": false, "SignalStrength": -85}
+      ]
+    }
+  ],
+  "Device/WiFi/SmartHandoverSettings/Policies": {
+    "Policies": {"EnableBandSteering": true, "EnableRoaming": false, "NoSteeringOUIs": "02:00:00:00:00:02;"}
+  },
+  "Device/IP/Interfaces/Interface[Alias='IP_DATA']": {
+    "Interface": {
+      "Status": "UP",
+      "LastChange": 86400,
+      "LowerLayers": "Device/PPP/Interfaces/Interface[PPP_DATA]",
+      "IPv4Addresses": [{"Status": "ENABLED", "IPAddress": "203.0.113.7"}],
+      "Stats": {"BytesSent": 1000, "BytesReceived": 5000, "ErrorsSent": 0, "ErrorsReceived": 1}
+    }
+  },
+  "Device/PPP/Interfaces": [
+    {
+      "Name": "Device/PPP/Interfaces/Interface[PPP_DATA]",
+      "TransportType": "PPPoE",
+      "ConnectionStatus": "CONNECTED",
+      "LastConnectionError": "ERROR_NONE"
+    }
+  ],
+  "Device/Optical/Interfaces": [
+    {
+      "Alias": "OPTICAL0",
+      "Status": "UP",
+      "OpticalSignalLevel": -18500,
+      "TransmitOpticalLevel": 2100,
+      "Temperature": 45000,
+      "Voltage": 3300000,
+      "BIASCurrent": 12000,
+      "Alarm": "NONE",
+      "Stats": {"BytesSent": 10, "BytesReceived": 20}
+    }
+  ],
+  "Device/Optical/G988/GponState": "OPERATIONAL",
+  "Device/Ethernet/Interfaces": [
+    {"Alias": "PHY1", "Status": "UP", "CurrentBitRate": 1000, "Role": "LAN", "Stats": {"BytesSent": 1, "BytesReceived": 2}},
+    {"Alias": "PHY2", "Status": "DOWN", "CurrentBitRate": 1000, "Role": "LAN", "Stats": {}},
+    {"Alias": "PHY6", "Status": "DOWN", "Upstream": true, "Role": "WAN", "Stats": {}}
+  ],
+  "Device/WiFi/NeighboringWiFiDiagnostic": {
+    "NeighboringWiFiDiagnostic": {
+      "DiagnosticsState": "COMPLETED",
+      "Result": [
+        {"BSSID": "02:AA:00:00:00:01", "SSID": "Neighbor-5G", "OperatingFrequencyBand": "5GHz", "Channel": 40,
+         "SignalStrength": -62, "OperatingChannelBandwidth": "80MHZ"},
+        {"BSSID": "02:AA:00:00:00:01", "SSID": "Neighbor-5G", "OperatingFrequencyBand": "5GHz", "Channel": 40,
+         "SignalStrength": -70, "OperatingChannelBandwidth": "80MHZ"},
+        {"BSSID": "02:AA:00:00:00:02", "SSID": "Neighbor-2G", "OperatingFrequencyBand": "2.4GHz", "Channel": 11,
+         "SignalStrength": -75, "OperatingChannelBandwidth": "20MHZ"}
+      ]
+    }
+  }
+}
