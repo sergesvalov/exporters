@@ -40,7 +40,7 @@ All settings are environment variables. They can also come from a JSON file name
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
-| `PORT` | `9878` | Port of `/metrics` and `/health`. |
+| `PORT` | `9878` | Port of `/metrics`, `/api/weather` and `/health`. |
 | `LISTEN_ADDRESS` | `0.0.0.0` | Address to listen on. |
 | `LOCATION_NAME` | `Paphos` | Value of the `location` label on every series. |
 | `LATITUDE`, `LONGITUDE` | `34.7754`, `32.4245` | The place, for Open-Meteo. |
@@ -106,6 +106,15 @@ expired warnings disappear), `weather_warning_onset_timestamp_seconds` and
 Exporter: `weather_up` (1 while the forecast is fresh) and, per `source`, `weather_source_up`,
 `weather_source_last_success_timestamp_seconds`, `weather_source_errors_total`,
 `weather_source_poll_duration_seconds`, `weather_source_interval_seconds`.
+
+## JSON for apps
+
+`GET /api/weather` returns everything as one JSON document, for a phone app or a widget: `current`
+(with `temperature_change_15m`), `hourly`, `daily`, `station`, `air`, `official`, `warnings` and
+`sources` (state of each source). Units are degrees Celsius, metres per second, mm, hPa, percent
+(0-100) and Unix seconds; `date` is a local date. A source without fresh data is `null`, so "no
+warnings" (`[]`) differs from "warnings unknown" (`null`). Without a fresh forecast the answer is
+503. The document is rebuilt at most every 30 seconds.
 
 ## Grafana dashboard
 

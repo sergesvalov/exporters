@@ -14,6 +14,7 @@ image is plain python:alpine.
 
 The last snapshot of every source is served on /metrics; a source that keeps failing is dropped
 after three of its intervals. /health answers 200 while the forecast source is fresh.
+/api/weather serves the same data as one JSON document for apps and widgets.
 
 Settings: environment variables (see README.md): PORT (9878), LISTEN_ADDRESS, LOCATION_NAME,
 LATITUDE, LONGITUDE, TIMEZONE, FORECAST_DAYS, FORECAST_HOURS, METAR_STATION, WMO_CITY_ID,
@@ -34,7 +35,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 
 def load_config(path):
@@ -95,6 +96,7 @@ INTERVALS = {  # seconds between polls of each source (minimum 60)
     "official": int(setting("OFFICIAL_SECONDS", "official_seconds", 3600)),
     "warnings": int(setting("WARNINGS_SECONDS", "warnings_seconds", 900)),
 }
+API_CACHE_SECONDS = 30  # /api/weather is rebuilt at most this often, however many clients ask
 RETRY_SECONDS = 300  # after a failure, try again this soon (or at the normal interval, if sooner)
 
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
@@ -356,12 +358,12 @@ def warning_level_type(title, severity):
     return level, ""
 
 
-def build_warnings(m, xml_text, now=None):
-    now = time.time() if now is None else now
+def read_warnings(xml_text, now):
+    """Warnings in force or announced, as dicts; cancelled, expired and foreign areas are skipped."""
     root = ET.fromstring(xml_text)
     if root.tag != A + "feed":
         raise ValueError("unexpected response: not an Atom feed")
-    top = 0
+    out = []
     for e in root.findall(A + "entry"):
         area = html.unescape(html.unescape(e.findtext(CAP + "areaDesc") or "")).strip()
         if METEOALARM_AREAS and area.lower() not in METEOALARM_AREAS:
@@ -373,8 +375,17 @@ def build_warnings(m, xml_text, now=None):
         if expires is not None and expires <= now:
             continue
         level, kind = warning_level_type(html.unescape(e.findtext(A + "title") or ""), e.findtext(CAP + "severity"))
+        out.append({"area": area, "level": level, "type": kind, "onset": onset, "expires": expires})
+    return out
+
+
+def build_warnings(m, xml_text, now=None):
+    now = time.time() if now is None else now
+    top = 0
+    for w in read_warnings(xml_text, now):
+        level, onset, expires = w["level"], w["onset"], w["expires"]
         active = onset is None or onset <= now
-        labels = {"area": area, "level": level, "type": kind}
+        labels = {"area": w["area"], "level": level, "type": w["type"]}
         m.add("weather_warning", 1 if active else 0, labels,
               "Official weather warning (MeteoAlarm): 1 in force now, 0 announced for later.")
         m.add("weather_warning_onset_timestamp_seconds", onset, labels, "When the warning starts.")
@@ -383,6 +394,107 @@ def build_warnings(m, xml_text, now=None):
             top = max(top, LEVELS[level])
     m.add("weather_warning_max_level", top, None,
           "Highest warning level in force: 0 none, 1 yellow, 2 orange, 3 red.")
+
+
+# --- JSON for apps: /api/weather ---------------------------------------------------------------
+class Values:
+    """Collects what a builder adds as plain values instead of Prometheus lines."""
+
+    def __init__(self):
+        self.items = []
+
+    def add(self, name, value, labels=None, help_="", type_="gauge"):
+        value = number(value)
+        if value is not None:
+            self.items.append((name, value, labels or {}))
+
+    def pick(self, names):
+        """{metric: key} -> {key: value}, None for what the source did not report."""
+        found = {name: value for name, value, _ in self.items}
+        return {key: found.get(name) for name, key in names.items()}
+
+
+CURRENT = {"temperature_2m": "temperature", "apparent_temperature": "apparent_temperature",
+           "relative_humidity_2m": "humidity", "dew_point_2m": "dew_point", "precipitation": "precipitation",
+           "weather_code": "code", "cloud_cover": "cloud_cover", "pressure_msl": "pressure",
+           "wind_speed_10m": "wind_speed", "wind_direction_10m": "wind_direction", "wind_gusts_10m": "wind_gust",
+           "uv_index": "uv_index", "is_day": "is_day"}
+HOURLY = {"temperature_2m": "temperature", "apparent_temperature": "apparent_temperature",
+          "precipitation": "precipitation", "precipitation_probability": "precipitation_probability",
+          "weather_code": "code", "wind_speed_10m": "wind_speed", "wind_gusts_10m": "wind_gust",
+          "uv_index": "uv_index", "is_day": "is_day"}
+DAILY = {"temperature_2m_max": "temperature_max", "temperature_2m_min": "temperature_min",
+         "precipitation_sum": "precipitation", "precipitation_probability_max": "precipitation_probability",
+         "wind_speed_10m_max": "wind_speed", "wind_gusts_10m_max": "wind_gust", "uv_index_max": "uv_index",
+         "weather_code": "code"}
+
+
+def json_rows(block, names, offset, time_key):
+    """Open-Meteo column arrays -> a list of rows with a Unix time each."""
+    block = block or {}
+    rows = []
+    for i, when in enumerate(block.get("time") or []):
+        row = {time_key: when if time_key == "date" else local_ts(when, offset)}
+        for field, key in names.items():
+            column = block.get(field) or []
+            row[key] = number(column[i]) if i < len(column) else None
+        for field in ("sunrise", "sunset") if time_key == "date" else ():
+            column = block.get(field) or []
+            row[field] = local_ts(column[i], offset) if i < len(column) else None
+        rows.append(row)
+    return rows
+
+
+def json_forecast(data):
+    offset, cur = data.get("utc_offset_seconds"), data.get("current") or {}
+    current = {"time": local_ts(cur.get("time"), offset)}
+    current.update({key: number(cur.get(field)) for field, key in CURRENT.items()})
+    return {"current": current,
+            "hourly": json_rows(data.get("hourly"), HOURLY, offset, "time"),
+            "daily": json_rows(data.get("daily"), DAILY, offset, "date")}
+
+
+def json_air_quality(data):
+    v = Values()
+    build_air_quality(v, data)
+    return {"air": v.pick({"weather_air_quality_index": "aqi",
+                           **{f"weather_air_{f}_micrograms_per_cubic_meter": f
+                              for f in ("pm10", "pm2_5", "dust", "ozone", "nitrogen_dioxide")}})}
+
+
+def json_metar(data):
+    v = Values()
+    build_metar(v, data)
+    station = v.pick({"weather_observation_timestamp_seconds": "time", "weather_temperature_celsius": "temperature",
+                      "weather_wind_speed_meters_per_second": "wind_speed", "weather_wind_gust_meters_per_second": "wind_gust",
+                      "weather_wind_direction_degrees": "wind_direction", "weather_pressure_msl_hpa": "pressure",
+                      "weather_visibility_meters": "visibility"})
+    info = next(labels for name, _, labels in v.items if name == "weather_metar_info")
+    return {"station": {"id": info["station"], "name": info["name"], **station}}
+
+
+def json_official(data, now):
+    v = Values()
+    build_official(v, data, now)
+    days, issued = {}, None
+    for name, value, labels in v.items:
+        if name.endswith("_issued_timestamp_seconds"):
+            issued = value
+            continue
+        day = days.setdefault(labels["day"], {"date": None, "weather": "", "temperature_max": None, "temperature_min": None})
+        if name.endswith("_info"):
+            day.update(date=labels["date"], weather=labels["weather"])
+        else:
+            day["temperature_max" if "_max_" in name else "temperature_min"] = value
+    return {"official": {"issued": issued, "days": list(days.values())}}
+
+
+def json_part(name, data, now):
+    if name == "warnings":
+        return {"warnings": read_warnings(data, now)}
+    if name == "official":
+        return json_official(data, now)
+    return {"forecast": json_forecast, "air_quality": json_air_quality, "metar": json_metar}[name](data)
 
 
 # --- Sources ----------------------------------------------------------------------------------
@@ -399,7 +511,7 @@ def forecast_url():
         "forecast_days": FORECAST_DAYS, "forecast_hours": FORECAST_HOURS,
         "current": "temperature_2m,relative_humidity_2m,apparent_temperature,dew_point_2m,precipitation,weather_code,"
                    "cloud_cover,pressure_msl,wind_speed_10m,wind_direction_10m,wind_gusts_10m,uv_index,is_day",
-        "hourly": "temperature_2m,precipitation_probability,precipitation,wind_gusts_10m",
+        "hourly": ",".join(HOURLY),
         "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max,"
                  "wind_speed_10m_max,wind_gusts_10m_max,uv_index_max,sunrise,sunset,daylight_duration"})
 
@@ -432,6 +544,7 @@ class Source:
         self.name, self.fetch, self.build = name, fetch, build
         self.interval = max(60, int(interval))
         self.snapshot, self.lines, self.meta = "", [], {}
+        self.data = None  # the last good answer, for /api/weather
         self.ok, self.success_at, self.next_at, self.errors, self.duration = False, None, 0.0, 0, 0.0
 
     def fresh(self, now):
@@ -444,15 +557,20 @@ class Poller:
         self.sources = [Source(n, f, b, INTERVALS.get(n, 900)) for n, (f, b) in source_map.items()]
         self.clock = clock
         self.lock = threading.Lock()
+        self.temperatures = {}  # model time -> temperature, the last hour
+        self.api_cache, self.api_lock = (0.0, None), threading.Lock()
 
     def poll(self, src):
         now = self.clock()
         started = time.monotonic()
         try:
             m = Metrics({"location": LOCATION_NAME})
-            src.build(m, src.fetch())
+            data = src.fetch()
+            src.build(m, data)
             with self.lock:
-                src.lines, src.meta = m.lines, m.meta
+                src.lines, src.meta, src.data = m.lines, m.meta, data
+                if src.name == "forecast":
+                    self.remember_temperature(data)
                 src.ok, src.success_at, src.next_at = True, now, now + src.interval
         except Exception as e:  # network, HTTP or format errors: keep the last good data for a while
             with self.lock:
@@ -461,6 +579,13 @@ class Poller:
             log(f"{src.name} failed: {type(e).__name__}: {e}")
         finally:
             src.duration = time.monotonic() - started
+
+    def remember_temperature(self, data):
+        cur = data.get("current") or {}
+        at, temp = local_ts(cur.get("time"), data.get("utc_offset_seconds")), number(cur.get("temperature_2m"))
+        if at is not None and temp is not None:
+            self.temperatures[at] = temp
+            self.temperatures = {t: v for t, v in self.temperatures.items() if at - 3600 <= t <= at}
 
     def poll_due(self):
         for src in self.sources:
@@ -475,6 +600,38 @@ class Poller:
     def healthy(self):
         now = self.clock()
         return any(s.name == "forecast" and s.fresh(now) for s in self.sources)
+
+    def api(self):
+        """The JSON document of /api/weather, or None while there is no fresh forecast."""
+        with self.api_lock:
+            now = self.clock()
+            built_at, body = self.api_cache
+            if body is None or not 0 <= now - built_at < API_CACHE_SECONDS:
+                body = self.build_api(now)
+                self.api_cache = (now, body)
+            return body
+
+    def build_api(self, now):
+        with self.lock:
+            snapshot = [(s.name, s.data if s.fresh(now) else None, s.ok, s.success_at) for s in self.sources]
+            temperatures = dict(self.temperatures)
+        # a source without fresh data stays null: "no data" must not look like "no warnings"
+        out = {"api": 1, "generated_at": round(now),
+               "location": {"name": LOCATION_NAME, "latitude": LATITUDE, "longitude": LONGITUDE, "timezone": TIMEZONE},
+               "current": None, "hourly": [], "daily": [], "station": None, "air": None, "official": None, "warnings": None,
+               "sources": {name: {"ok": ok, "updated": None if at is None else round(at)} for name, _, ok, at in snapshot}}
+        for name, data, _, _ in snapshot:
+            if data is not None:
+                try:
+                    out.update(json_part(name, data, now))
+                except Exception as e:  # one odd source must not take the others down
+                    log(f"{name}: no JSON: {type(e).__name__}: {e}")
+        cur = out["current"]
+        if not cur or cur["temperature"] is None:
+            return None
+        before = temperatures.get((cur["time"] or 0) - 900)
+        cur["temperature_change_15m"] = None if before is None else round(cur["temperature"] - before, 1)
+        return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
 
     def metrics(self):
         now = self.clock()
@@ -503,11 +660,15 @@ def make_handler(poller):
         def do_GET(self):
             if self.path.startswith("/metrics"):
                 self._send(200, poller.metrics()[0], "text/plain; version=0.0.4; charset=utf-8")
+            elif self.path.split("?")[0] == "/api/weather":
+                body = poller.api()
+                self._send(503 if body is None else 200, body or '{"error":"no fresh forecast"}',
+                           "application/json; charset=utf-8")
             elif self.path.startswith("/health"):
                 ok = poller.healthy()
                 self._send(200 if ok else 503, "ok\n" if ok else "forecast not read recently\n", "text/plain")
             else:
-                self._send(404, "see /metrics\n", "text/plain")
+                self._send(404, "see /metrics and /api/weather\n", "text/plain")
 
         def _send(self, code, body, ctype):
             data = body.encode()
