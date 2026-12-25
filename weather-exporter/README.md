@@ -135,7 +135,7 @@ Warnings are those of the country. An unknown place is 404.
 Open-Meteo model for the point, not station readings. It is fetched only when somebody asks, at most every 10 minutes per
 place; nothing is stored. 503 when the source does not answer.
 
-Northern warnings come in Turkish; `text_ru` is their machine translation by [MyMemory](https://mymemory.translated.net/) (only that public
+Northern warnings come in Turkish, those of Moscow in Russian; `text_ru`, `text_en` and `text_el` are their machine translations by [MyMemory](https://mymemory.translated.net/) (only that public
 text is sent, each one once), `null` when it does not answer.
 `dust_waves` of a model are the spells with 150 µg/m³ of dust or more (`start`, `end`, `peak`; `null` = outside the series), of
 `air_station` the measured ones, PM10 of 120 or more, kept in memory for three days.

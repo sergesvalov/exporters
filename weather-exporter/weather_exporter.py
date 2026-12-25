@@ -40,7 +40,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 
 def load_config(path):
@@ -627,42 +627,48 @@ def read_kktc_warnings(page):
             for x in dict.fromkeys(texts) if x]
 
 
+LETTERS = {"ru": "[а-яё]", "en": "[a-z]", "el": "[α-ωά-ώ]"}  # an answer in another script is no translation
+
+
 class Translator:
-    """Turkish -> Russian for the northern warnings. Every text is asked for once; without an answer it stays Turkish."""
+    """Warnings for readers of other languages. Every text is asked for once; without an answer it stays as it is."""
 
     def __init__(self, fetch=None, clock=time.monotonic):
         self.fetch, self.clock, self.lock = fetch or self.ask, clock, threading.Lock()
         self.known, self.failed = {}, {}
 
     @staticmethod
-    def ask(text):
-        answer = json.loads(http_get(TRANSLATE_URL + "?" + urllib.parse.urlencode({"q": text, "langpair": "tr|ru"})))
+    def ask(text, source, target):
+        answer = json.loads(http_get(TRANSLATE_URL + "?" + urllib.parse.urlencode({"q": text, "langpair": f"{source}|{target}"})))
         if str(answer.get("responseStatus")) != "200":
             raise ValueError(f"translation refused: {answer.get('responseStatus')}")
         return answer["responseData"]["translatedText"]
 
-    def __call__(self, text):
+    def __call__(self, text, source, target):
+        key = (text, target)
         with self.lock:
-            if text not in self.known and self.clock() - self.failed.get(text, -1e9) >= 3600:
+            if key not in self.known and self.clock() - self.failed.get(key, -1e9) >= 3600:
                 try:
-                    found = " ".join(html.unescape(self.fetch(text)).split())[:400]
-                    if not re.search("[а-яё]", found, re.I):
-                        raise ValueError("the answer is not Russian")
-                    self.known[text] = found
+                    found = " ".join(html.unescape(self.fetch(text, source, target)).split())[:400]
+                    if not re.search(LETTERS[target], found, re.I) or found == text:
+                        raise ValueError(f"the answer is not in {target}")
+                    self.known[key] = found
                 except Exception as e:  # noqa: BLE001 - the original is good enough
-                    self.failed[text] = self.clock()
+                    self.failed[key] = self.clock()
                     log(f"translation failed: {type(e).__name__}: {e}")
                 for memory in (self.known, self.failed):
-                    while len(memory) > 200:
+                    while len(memory) > 600:
                         del memory[next(iter(memory))]
-            return self.known.get(text)
+            return self.known.get(key)
 
 
 TRANSLATE = Translator()
 
 
-def translated(warnings, translate=None):
-    return [{**w, "text_ru": (translate or TRANSLATE)(w["text"])} for w in warnings]
+def translated(warnings, source, translate=None):
+    """text_ru, text_en and text_el beside the text, without the language it is written in."""
+    return [{**w, **{f"text_{to}": (translate or TRANSLATE)(w["text"], source, to) if w["text"] else None for to in LETTERS if to != source}}
+            for w in warnings]
 
 
 def read_kktc_forecast(page, town):
@@ -825,7 +831,7 @@ class RoshydrometArea:
         links = roshydromet_links(ROSHYDROMET.get(), self.area)
         self.documents = {link: self.documents.get(link) or http_get(link, FEED_ACCEPT) for link, _ in links}
         found = [read_roshydromet(self.documents[link], level) for link, level in links]
-        return [w for i, w in enumerate(found) if w and w not in found[:i]]
+        return translated([w for i, w in enumerate(found) if w and w not in found[:i]], "ru")
 
 
 class SharedPage:
@@ -1152,7 +1158,7 @@ class Places:
         self.fetch_past, self.past = fetch_past, {}
         make = make or (lambda place: Poller(sources(place, warnings=False), main.clock, place))
         make_north = make_north or (lambda clock: Poller(
-            {"kktc_warnings": (lambda: translated(read_kktc_warnings(KKTC_STATIONS.get())), no_metrics)}, clock))
+            {"kktc_warnings": (lambda: translated(read_kktc_warnings(KKTC_STATIONS.get()), "tr"), no_metrics)}, clock))
         for raw in PLACES if configured is None else configured:
             place = place_info(raw)
             if (place["latitude"], place["longitude"]) == (main.place["latitude"], main.place["longitude"]):

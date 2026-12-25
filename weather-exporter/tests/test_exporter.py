@@ -412,18 +412,21 @@ class TranslatorTest(unittest.TestCase):
     def test_every_text_is_asked_once(self):
         asked, clock = [], [0.0]
 
-        def fetch(text):
-            asked.append(text)
+        def fetch(text, source, target):
+            asked.append((text, target))
             if text == "bad":
                 raise OSError("no network")
-            return "same" if text == "odd" else "Ожидается &quot;шторм&quot;"
+            return "same" if text == "odd" else {"ru": "Ожидается &quot;шторм&quot;", "en": "Storm expected", "el": "Αναμένεται καταιγίδα"}[target]
         tr = wx.Translator(fetch, lambda: clock[0])
-        self.assertEqual([tr("fırtına"), tr("fırtına"), tr("bad"), tr("bad"), tr("odd")], ['Ожидается "шторм"'] * 2 + [None] * 3)
-        self.assertEqual(asked, ["fırtına", "bad", "odd"])
+        self.assertEqual([tr(x, "tr", "ru") for x in ("fırtına", "fırtına", "bad", "bad", "odd")], ['Ожидается "шторм"'] * 2 + [None] * 3)
+        self.assertEqual(asked, [("fırtına", "ru"), ("bad", "ru"), ("odd", "ru")])
         clock[0] = 3600
-        tr("bad")
-        self.assertEqual(asked[-1], "bad")
-        self.assertEqual(wx.translated([{"text": "fırtına"}], tr), [{"text": "fırtına", "text_ru": 'Ожидается "шторм"'}])
+        tr("bad", "tr", "ru")
+        self.assertEqual(asked[-1], ("bad", "ru"))
+        self.assertEqual(wx.translated([{"text": "fırtına"}], "tr", tr),
+                         [{"text": "fırtına", "text_ru": 'Ожидается "шторм"', "text_en": "Storm expected", "text_el": "Αναμένεται καταιγίδα"}])
+        self.assertEqual(sorted(wx.translated([{"text": "шторм"}], "ru", tr)[0]), ["text", "text_el", "text_en"])
+        self.assertIsNone(wx.translated([{"text": ""}], "ru", tr)[0]["text_en"])
 
 
 class DustTest(unittest.TestCase):
