@@ -11,6 +11,16 @@ sources that need no API key or account:
 | `official`: [WMO World Weather](https://worldweather.wmo.int) | The official forecast of the national weather service (for Cyprus: the Department of Meteorology) | 1 h |
 | `warnings`: [MeteoAlarm](https://meteoalarm.org) | Official yellow / orange / red weather warnings of one country | 15 min |
 
+Other sources are used only by the [JSON for apps](#json-for-apps), and only for places that name them:
+
+| Source | What |
+|--------|------|
+| [KKTC Meteoroloji Dairesi](http://kktcmeteor.org/) | Northern Cyprus: station readings, three-day forecast, warnings |
+| [Roshydromet](https://meteoinfo.ru/) | Moscow: warnings |
+| [Department of Labour Inspection](https://www.airquality.dli.mlsi.gov.cy/) | Cyprus: measured air quality |
+| [SILAM](https://silam.fmi.fi/), Finnish Meteorological Institute | Air quality model for Europe |
+| [MyMemory](https://mymemory.translated.net/) | Machine translation of the warnings |
+
 Model and station readings share metric names and differ by the `source` label (`model` /
 `station`), so the two fit on one graph: the model describes the grid cell around the place, the
 station is a real thermometer, usually at an airport a few kilometres away.
@@ -128,7 +138,7 @@ or `kktc`), and `warning_sources` says which services have fresh data.
 [KKTC Meteoroloji Dairesi](http://kktcmeteor.org/). Then
 `/api/weather?place=<id>` answers for that place and every document lists them all in `places`. Other
 places are fetched only when somebody asks, with the same poll intervals; they have no metrics.
-Warnings are those of the country. An unknown place is 404.
+An unknown place is 404.
 
 `GET /api/history[?place=<id>]` returns the last seven full days and today so far by the hour, oldest first: `hours` with
 `time`, `date`, `temperature`, `humidity`, `precipitation`, `wind_speed`, `wind_gust`, `aqi` and `dust`. This is the
@@ -136,9 +146,12 @@ Open-Meteo model for the point, not station readings. It is fetched only when so
 place; nothing is stored. 503 when the source does not answer.
 
 Northern warnings come in Turkish, those of Moscow in Russian; `text_ru`, `text_en` and `text_el` are their machine translations by [MyMemory](https://mymemory.translated.net/) (only that public
-text is sent, each one once), `null` when it does not answer.
+text is sent, each one once), `null` when it does not answer. Turkish names of Cypriot towns are replaced by the usual ones
+before translation (`Girne` is Kyrenia, Кирения, Κερύνεια); Trikomo stays «Искеле» in Russian.
+
 `dust_waves` of a model are the spells with 150 µg/m³ of dust or more (`start`, `end`, `peak`; `null` = outside the series), of
 `air_station` the measured ones, PM10 of 120 or more, kept in memory for three days.
+
 `air_silam` is [SILAM](https://silam.fmi.fi/) of the Finnish Meteorological Institute (0.1°, Europe up to 45° E, no key), index counted here.
 `air` is the European model (CAMS regional ensemble of the EU's Copernicus programme, 0.1°), `air_global` the CAMS global
 model (0.4°, no pollen), both through Open-Meteo; `air_station` is measured: PM2.5, PM10,
