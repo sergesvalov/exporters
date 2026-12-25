@@ -40,7 +40,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.6.0"
+__version__ = "1.7.0"
 
 
 def load_config(path):
@@ -91,6 +91,7 @@ FORECAST_HOURS = min(168, max(1, int(setting("FORECAST_HOURS", "forecast_hours",
 METAR_STATION = optional(setting("METAR_STATION", "metar_station", "LCPH")).upper()
 WMO_CITY_ID = optional(setting("WMO_CITY_ID", "wmo_city_id", "1442"))
 AIR_STATION = optional(setting("AIR_STATION", "air_station", ""))
+SEA = as_bool(setting("SEA", "sea", "false"))
 METEOALARM_COUNTRY = optional(setting("METEOALARM_COUNTRY", "meteoalarm_country", "cyprus")).lower()
 METEOALARM_AREAS = [a.lower() for a in as_list(setting("METEOALARM_AREAS", "meteoalarm_areas", []))]
 AIR_QUALITY = as_bool(setting("AIR_QUALITY", "air_quality", "true"))
@@ -108,6 +109,7 @@ INTERVALS = {  # seconds between polls of each source (minimum 60)
     "roshydromet": 1800,
     "kktc_official": 3600,
     "kktc_warnings": 1800,
+    "marine": 3600,
 }
 API_CACHE_SECONDS = 30  # /api/weather is rebuilt at most this often, however many clients ask
 HISTORY_CACHE_SECONDS = 600  # /api/history asks the source at most this often per place
@@ -117,6 +119,7 @@ PLACES = json.loads(PLACES) if isinstance(PLACES, str) else PLACES
 RETRY_SECONDS = 300  # after a failure, try again this soon (or at the normal interval, if sooner)
 
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+MARINE_URL = "https://marine-api.open-meteo.com/v1/marine"
 AIR_QUALITY_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
 METAR_URL = "https://aviationweather.gov/api/data/metar"
 WMO_URL = "https://worldweather.wmo.int/en/json/{}_en.json"
@@ -473,7 +476,20 @@ def json_forecast(data):
     current.update({key: number(cur.get(field)) for field, key in CURRENT.items()})
     return {"current": current,
             "hourly": json_rows(data.get("hourly"), HOURLY, offset, "time"),
-            "daily": json_rows(data.get("daily"), DAILY, offset, "date")}
+            "daily": json_rows(data.get("daily"), DAILY, offset, "date"),
+            "minutes": json_minutes(data.get("minutely_15"), offset)}
+
+
+def json_minutes(block, offset):
+    """Precipitation by the quarter of an hour. Open-Meteo sums the preceding 15 minutes, here `time` is the start."""
+    rows = json_rows(block, {"precipitation": "precipitation", "weather_code": "code"}, offset, "time")
+    return [dict(row, time=row["time"] - 900) for row in rows if row["time"] is not None]
+
+
+def json_marine(data):
+    """Hours of the nearest sea cell; those without a wave height (land, a small bay) are left out."""
+    rows = json_rows(data.get("hourly"), {"wave_height": "wave", "sea_surface_temperature": "temperature"}, data.get("utc_offset_seconds"), "time")
+    return {"sea": [row for row in rows if row["time"] is not None and row["wave"] is not None] or None}
 
 
 AIR_DAILY = {"european_aqi": "aqi", "pm10": "pm10", "pm2_5": "pm2_5", "dust": "dust"}
@@ -534,7 +550,15 @@ def json_air_quality(data):
                    for d in sorted({when[:10] for when in hourly.get("time") or []}) if d >= str(current.get("time") or "")[:10]]
     offset = data.get("utc_offset_seconds")
     air["dust_waves"] = waves(((local_ts(t, offset), number(v)) for t, v in zip(hourly.get("time") or [], hourly.get("dust") or [])), DUST_HIGH)
+    air["hours"] = [{"time": local_ts(t, offset), "aqi": column(hourly, "european_aqi", i), "dust": column(hourly, "dust", i),
+                     "pollen": {k: v for k in POLLEN if (v := column(hourly, k + "_pollen", i))}}
+                    for i, t in enumerate(hourly.get("time") or []) if t[:10] >= str(current.get("time") or "")[:10]][:48]
     return {"air": air}
+
+
+def column(block, field, i):
+    values = block.get(field) or []
+    return number(values[i]) if i < len(values) else None
 
 
 def json_metar(data):
@@ -570,13 +594,13 @@ def place_info(p):
             "latitude": float(p["latitude"]), "longitude": float(p["longitude"]),
             "metar": optional(p.get("metar") or "").upper(), "wmo_city": optional(p.get("wmo_city") or ""),
             "kktc_station": str(p.get("kktc_station") or ""), "kktc_forecast": str(p.get("kktc_forecast") or ""),
-            "air_station": optional(p.get("air_station") or ""),
+            "air_station": optional(p.get("air_station") or ""), "sea": as_bool(p.get("sea") or "false"),
             "timezone": str(p.get("timezone") or TIMEZONE), "roshydromet_area": str(p.get("roshydromet_area") or "")}
 
 
 HOME = {"id": "", "name": LOCATION_NAME, "region": "", "latitude": LATITUDE, "longitude": LONGITUDE,
         "metar": METAR_STATION, "wmo_city": WMO_CITY_ID, "kktc_station": "", "kktc_forecast": "",
-        "air_station": AIR_STATION, "timezone": TIMEZONE, "roshydromet_area": ""}
+        "air_station": AIR_STATION, "sea": SEA, "timezone": TIMEZONE, "roshydromet_area": ""}
 
 
 # --- Northern Cyprus: the KKTC Meteoroloji Dairesi publishes its data as HTML tables -----------
@@ -912,10 +936,12 @@ def json_part(name, data, now, offset=0):
         return {}  # Places.document adds the warnings
     if name == "air_global":  # no pollen in the global model
         air = json_air_quality(data)["air"]
-        return {name: {**{k: v for k, v in air.items() if k != "pollen"},
+        return {name: {**{k: v for k, v in air.items() if k not in ("pollen", "hours")},
                        "days": [{k: v for k, v in d.items() if not k.startswith("pollen")} for d in air["days"]]}}
     if name == "air_station":  # a silent station repeats its last hour
         return {name: data if now - data["time"] < AIR_STATION_MAX_AGE else None}
+    if name == "marine":
+        return json_marine(data)
     if name == "warnings":
         return {"warnings": read_warnings(data, now)}
     if name == "official":
@@ -938,8 +964,15 @@ def forecast_url(place=HOME):
         "current": "temperature_2m,relative_humidity_2m,apparent_temperature,dew_point_2m,precipitation,weather_code,"
                    "cloud_cover,pressure_msl,wind_speed_10m,wind_direction_10m,wind_gusts_10m,uv_index,is_day",
         "hourly": ",".join(HOURLY),
+        "minutely_15": "precipitation,weather_code", "forecast_minutely_15": 16,
         "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max,"
                  "wind_speed_10m_max,wind_gusts_10m_max,uv_index_max,sunrise,sunset,daylight_duration"})
+
+
+def marine_url(place=HOME):
+    return MARINE_URL + "?" + urllib.parse.urlencode({
+        "latitude": place["latitude"], "longitude": place["longitude"], "timezone": place["timezone"],
+        "cell_selection": "sea", "forecast_hours": 36, "hourly": "wave_height,sea_surface_temperature"})
 
 
 def air_quality_url(place=HOME, model="auto"):
@@ -996,6 +1029,8 @@ def sources(place=HOME, warnings=True):
         out["air_quality"] = (lambda: json.loads(http_get(air_quality_url(place))), build_air_quality)
         out["air_global"] = (lambda: json.loads(http_get(air_quality_url(place, "cams_global"))), no_metrics)
         out["air_silam"] = (lambda: read_silam(http_get(silam_url(place, time.time()), "text/csv, text/plain", 60)), no_metrics)
+    if place["sea"]:
+        out["marine"] = (lambda: json.loads(http_get(marine_url(place))), no_metrics)
     if place["metar"]:
         out["metar"] = (lambda: json.loads(http_get(METAR_URL + "?" + urllib.parse.urlencode(
             {"ids": place["metar"], "format": "json"})) or "[]"), build_metar)
@@ -1124,6 +1159,7 @@ class Poller:
         out = {"api": 1, "generated_at": round(now),
                "location": {**{k: self.place[k] for k in ("id", "name", "latitude", "longitude")}, "timezone": self.place["timezone"]},
                "current": None, "hourly": [], "daily": [], "station": None, "air": None, "air_global": None, "air_silam": None, "air_station": None, "official": None, "warnings": None,
+               "minutes": [], "sea": None,
                "sources": {name: {"ok": ok, "updated": None if at is None else round(at)} for name, _, ok, at in snapshot}}
         offset = next((d.get("utc_offset_seconds") or 0 for name, d, _, _ in snapshot if name == "forecast" and d), 0)
         for name, data, _, _ in snapshot:

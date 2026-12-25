@@ -64,6 +64,7 @@ All settings are environment variables. They can also come from a JSON file name
 | `METEOALARM_COUNTRY` | `cyprus` | Country feed of MeteoAlarm (`feeds.meteoalarm.org/feeds/meteoalarm-legacy-atom-<country>`); `off` = none. |
 | `METEOALARM_AREAS` | empty (all) | Areas of that country to keep, comma-separated, as in the feed's `cap:areaDesc`. |
 | `FORECAST_SECONDS`, `AIR_QUALITY_SECONDS`, `METAR_SECONDS`, `OFFICIAL_SECONDS`, `WARNINGS_SECONDS` | `900`, `3600`, `600`, `3600`, `900` | Poll interval of each source, seconds (minimum 60). |
+| `SEA` | `false` | The place is on the coast: adds `sea` to `/api/weather` (Open-Meteo Marine). In `PLACES` it is `sea: true`. |
 | `PLACES` | empty | Other places for `/api/weather`, see [JSON for apps](#json-for-apps). |
 | `REQUEST_TIMEOUT` | `20` | Request timeout, seconds. |
 
@@ -148,6 +149,11 @@ place; nothing is stored. 503 when the source does not answer.
 Northern warnings come in Turkish, those of Moscow in Russian; `text_ru`, `text_en` and `text_el` are their machine translations by [MyMemory](https://mymemory.translated.net/) (only that public
 text is sent, each one once), `null` when it does not answer. Turkish names of Cypriot towns are replaced by the usual ones
 before translation (`Girne` is Kyrenia, Кирения, Κερύνεια); Trikomo stays «Искеле» in Russian.
+
+`minutes` is precipitation for the next hours by 15 minutes (`time` is the start, mm in the quarter, weather `code`). Outside
+Central Europe and North America Open-Meteo interpolates it from hourly models, so it is an estimate, not a radar.
+`sea` is the nearest sea cell by the hour (`wave`, metres, and water `temperature`) for places marked `sea: true`, else
+`null`. `air.hours` has `aqi`, `dust` and the `pollen` in the air for the next 48 hours at most.
 
 `dust_waves` of a model are the spells with 150 µg/m³ of dust or more (`start`, `end`, `peak`; `null` = outside the series), of
 `air_station` the measured ones, PM10 of 120 or more, kept in memory for three days.

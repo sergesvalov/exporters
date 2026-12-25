@@ -221,6 +221,33 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(doc["official"]["days"][0]["temperature_max"], 17)
         self.assertIn(("Thessalia", "yellow", "rain"), [(w["area"], w["level"], w["type"]) for w in doc["warnings"]])
 
+    def test_rain_by_the_quarter(self):
+        block = {"time": ["2026-12-06T12:15", "2026-12-06T12:30"], "precipitation": [0.0, 0.4], "weather_code": [3, 61]}
+        poller, _ = self.make(forecast=(dict(FORECAST, minutely_15=block), wx.build_forecast))
+        poller.poll_due()
+        minutes = json.loads(poller.api())["minutes"]
+        self.assertEqual(minutes[1], {"time": local(2026, 12, 6, 12, 15), "precipitation": 0.4, "code": 61}, "the source stamps the end of a quarter")
+        self.assertIn("forecast_minutely_15=16", wx.forecast_url())
+
+    def test_sea(self):
+        hourly = {"time": ["2026-12-06T12:00", "2026-12-06T13:00"], "wave_height": [0.6, None], "sea_surface_temperature": [18.7, 18.8]}
+        poller, _ = self.make(marine=({"utc_offset_seconds": 7200, "hourly": hourly}, wx.no_metrics))
+        poller.poll_due()
+        self.assertEqual(json.loads(poller.api())["sea"], [{"time": local(2026, 12, 6, 12, 0), "wave": 0.6, "temperature": 18.7}])
+        inland = dict(hourly, wave_height=[None, None])
+        self.assertIsNone(wx.json_marine({"utc_offset_seconds": 7200, "hourly": inland})["sea"])
+        self.assertIn("marine", wx.sources(dict(wx.HOME, sea=True)))
+        self.assertTrue(wx.place_info({"id": "x", "latitude": 1, "longitude": 2, "sea": True})["sea"])
+
+    def test_air_by_the_hour(self):
+        hourly = {"time": ["2026-12-05T23:00", "2026-12-06T00:00", "2026-12-06T01:00"], "european_aqi": [20, 30, None], "dust": [1, 2, 3],
+                  "olive_pollen": [9, 0, 4.5]}
+        data = dict(AIR, utc_offset_seconds=7200, current=dict(AIR["current"], time="2026-12-06T12:00"), hourly=hourly)
+        self.assertEqual(wx.json_air_quality(data)["air"]["hours"], [
+            {"time": local(2026, 12, 6, 0, 0), "aqi": 30, "dust": 2, "pollen": {}},
+            {"time": local(2026, 12, 6, 1, 0), "aqi": None, "dust": 3, "pollen": {"olive": 4.5}}], "from midnight, only pollen that is there")
+        self.assertNotIn("hours", wx.json_part("air_global", data, NOW)["air_global"])
+
     def test_change_over_15_minutes(self):
         poller, clock = self.make()
         poller.poll_due()
