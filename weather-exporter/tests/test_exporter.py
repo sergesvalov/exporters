@@ -318,6 +318,25 @@ class PlacesTest(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertFalse(places.known("moscow"))
 
+    def test_history(self):
+        places, clock, _ = self.make()
+        clock[0] = float(NOW)
+        times = [time.strftime("%Y-%m-%dT%H:00", time.gmtime(NOW + 7200 + 3600 * h)) for h in range(-30, 5)]
+        weather = {"utc_offset_seconds": 7200, "hourly": {"time": times, "temperature_2m": list(range(35)), "precipitation": [0.1] * 35}}
+        air = {"utc_offset_seconds": 7200, "hourly": {"time": times[2:], "dust": [40] * 33, "european_aqi": [20] * 33}}
+        answers = [(weather, air), (weather, None)]
+        places.fetch_past = lambda place: answers.pop(0)
+        hours = json.loads(places.history("kyrenia"))["hours"]
+        self.assertTrue(all(h["time"] <= NOW for h in hours), "only hours that have begun")
+        self.assertGreater(hours[-1]["time"], NOW - 3600)
+        self.assertEqual((hours[0]["date"], hours[0]["temperature"], hours[0]["dust"], hours[0]["humidity"]), (times[0][:10], 0, None, None))
+        self.assertEqual((hours[2]["dust"], hours[2]["aqi"]), (40, 20))
+        places.history("kyrenia")
+        self.assertEqual(len(answers), 1, "cached")
+        clock[0] += wx.HISTORY_CACHE_SECONDS
+        self.assertIsNone(json.loads(places.history("kyrenia"))["hours"][5]["dust"], "no air quality: the weather is still there")
+        self.assertIsNone(places.history("paphos"), "the source does not answer")
+
     def test_sources_of_a_place(self):
         place = wx.place_info(self.CONFIGURED[1])
         self.assertEqual(set(wx.sources(place, warnings=False)), {"forecast", "air_quality", "metar"})

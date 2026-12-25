@@ -128,6 +128,11 @@ or `kktc`), and `warning_sources` says which services have fresh data.
 places are fetched only when somebody asks, with the same poll intervals; they have no metrics.
 Warnings are those of the country. An unknown place is 404.
 
+`GET /api/history[?place=<id>]` returns the last seven full days and today so far by the hour, oldest first: `hours` with
+`time`, `date`, `temperature`, `humidity`, `precipitation`, `wind_speed`, `wind_gust`, `aqi` and `dust`. This is the
+Open-Meteo model for the point, not station readings. It is fetched only when somebody asks, at most every 10 minutes per
+place; nothing is stored. 503 when the source does not answer.
+
 ## Grafana dashboard
 
 [`grafana/weather.json`](grafana/weather.json), "Weather": now (model against station), warnings, air quality, the next 48 hours, the next days (model and official forecast) and history.

@@ -34,10 +34,11 @@ import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 
 def load_config(path):
@@ -102,6 +103,8 @@ INTERVALS = {  # seconds between polls of each source (minimum 60)
     "kktc_warnings": 1800,
 }
 API_CACHE_SECONDS = 30  # /api/weather is rebuilt at most this often, however many clients ask
+HISTORY_CACHE_SECONDS = 600  # /api/history asks the source at most this often per place
+HISTORY_DAYS = 7  # full days before today in /api/history
 PLACES = setting("PLACES", "places", [])  # other places of /api/weather, see README.md
 PLACES = json.loads(PLACES) if isinstance(PLACES, str) else PLACES
 RETRY_SECONDS = 300  # after a failure, try again this soon (or at the normal interval, if sooner)
@@ -652,6 +655,42 @@ def air_quality_url(place=HOME):
                              *(k + "_pollen" for k in POLLEN)])})
 
 
+HISTORY = {"temperature_2m": "temperature", "relative_humidity_2m": "humidity", "precipitation": "precipitation",
+           "wind_speed_10m": "wind_speed", "wind_gusts_10m": "wind_gust"}
+HISTORY_AIR = {"european_aqi": "aqi", "dust": "dust"}
+
+
+def history_url(base, names, place=HOME):
+    return base + "?" + urllib.parse.urlencode({
+        "latitude": place["latitude"], "longitude": place["longitude"], "timezone": TIMEZONE, "wind_speed_unit": "ms",
+        "past_days": HISTORY_DAYS, "forecast_days": 1, "hourly": ",".join(names)})
+
+
+def json_history(weather, air, now):
+    """Hours that have already begun, oldest first; `air` may be None. `date` is the local date of the hour."""
+    def rows(data, names):
+        hourly = (data or {}).get("hourly") or {}
+        found = json_rows(hourly, names, (data or {}).get("utc_offset_seconds"), "time")
+        return [dict(row, date=when[:10]) for row, when in zip(found, hourly.get("time") or [])
+                if row["time"] is not None and row["time"] <= now]
+    by_time = {row["time"]: row for row in rows(air, HISTORY_AIR)}
+    empty = dict.fromkeys(HISTORY_AIR.values())
+    return [{**empty, **by_time.get(row["time"], {}), **row} for row in rows(weather, HISTORY)]
+
+
+def fetch_history(place):
+    """(forecast answer, air quality answer or None): the air is optional, the weather is not."""
+    with ThreadPoolExecutor(2) as pool:
+        weather = pool.submit(http_get, history_url(FORECAST_URL, HISTORY, place))
+        air = pool.submit(http_get, history_url(AIR_QUALITY_URL, HISTORY_AIR, place)) if AIR_QUALITY else None
+        try:
+            air = json.loads(air.result()) if air else None
+        except Exception as e:  # noqa: BLE001 - any failure of the optional part
+            log(f"air quality history: {e}")
+            air = None
+        return json.loads(weather.result()), air
+
+
 def sources(place=HOME, warnings=True):
     """name -> (fetch() -> raw data, build(metrics, data)) for the enabled sources."""
     out = {"forecast": (lambda: json.loads(http_get(forecast_url(place))), build_forecast)}
@@ -820,8 +859,9 @@ class Poller:
 class Places:
     """The JSON documents of all places. The main one is polled on schedule, the others on demand."""
 
-    def __init__(self, main, configured=None, make=None, make_north=None):
+    def __init__(self, main, configured=None, make=None, make_north=None, fetch_past=fetch_history):
         self.main, self.pollers = main, {}
+        self.fetch_past, self.past = fetch_past, {}
         make = make or (lambda place: Poller(sources(place, warnings=False), main.clock, place))
         make_north = make_north or (lambda clock: Poller(
             {"kktc_warnings": (lambda: read_kktc_warnings(KKTC_STATIONS.get()), no_metrics)}, clock))
@@ -835,6 +875,7 @@ class Places:
         # Northern warnings are about the whole island too: every place gets them, the reader picks the services
         self.north = make_north(main.clock) if any(p.place.get("kktc_station") for p in self.pollers.values()) else None
         self.listing = [{k: p.place[k] for k in ("id", "name", "region")} for p in self.pollers.values()]
+        self.past_locks = {id(p): threading.Lock() for p in [main, *self.pollers.values()]}
 
     def known(self, place_id):
         return not place_id or place_id in self.pollers
@@ -858,6 +899,23 @@ class Places:
         doc["warnings"] = sum(found, []) if found else None
         return json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
 
+    def history(self, place_id=""):
+        """The last days of a place by the hour, or None when the source does not answer."""
+        poller = self.pollers.get(place_id, self.main)
+        with self.past_locks[id(poller)]:
+            now = self.main.clock()
+            when, body = self.past.get(id(poller), (None, None))
+            if when is None or not 0 <= now - when < HISTORY_CACHE_SECONDS:
+                try:
+                    hours = json_history(*self.fetch_past(poller.place), now)
+                except Exception as e:  # noqa: BLE001 - the reader keeps what it has
+                    log(f"history of {place_id or 'the main place'}: {e}")
+                    return None
+                body = json.dumps({"generated_at": round(now), "hours": hours}, separators=(",", ":")) if hours else None
+                if body:
+                    self.past[id(poller)] = (now, body)
+            return body
+
 
 def make_handler(poller, places=None):
     places = places or Places(poller, [])
@@ -866,14 +924,15 @@ def make_handler(poller, places=None):
         def do_GET(self):
             if self.path.startswith("/metrics"):
                 self._send(200, poller.metrics()[0], "text/plain; version=0.0.4; charset=utf-8")
-            elif self.path.split("?")[0] == "/api/weather":
+            elif self.path.split("?")[0] in ("/api/weather", "/api/history"):
                 query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
                 place_id = (query.get("place") or [""])[0]
                 if not places.known(place_id):
                     self._send(404, '{"error":"unknown place"}', "application/json; charset=utf-8")
                     return
-                body = places.document(place_id)
-                self._send(503 if body is None else 200, body or '{"error":"no fresh forecast"}',
+                past = self.path.startswith("/api/history")
+                body = places.history(place_id) if past else places.document(place_id)
+                self._send(503 if body is None else 200, body or '{"error":"no %s"}' % ("history" if past else "fresh forecast"),
                            "application/json; charset=utf-8")
             elif self.path.startswith("/health"):
                 ok = poller.healthy()
