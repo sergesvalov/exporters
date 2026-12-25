@@ -339,7 +339,7 @@ class PlacesTest(unittest.TestCase):
 
     def test_sources_of_a_place(self):
         place = wx.place_info(self.CONFIGURED[1])
-        self.assertEqual(set(wx.sources(place, warnings=False)), {"forecast", "air_quality", "metar"})
+        self.assertEqual(set(wx.sources(place, warnings=False)), {"forecast", "air_quality", "air_global", "metar"})
         self.assertIn("latitude=35.3364", wx.forecast_url(place))
         self.assertEqual(place["metar"], "LCEN")
 
@@ -385,6 +385,13 @@ class AirStationTest(unittest.TestCase):
         self.assertEqual((gas_only["pm10"], gas_only["ozone"], gas_only["aqi"]), (None, 73.4, None))
         with self.assertRaises(ValueError):
             wx.read_air_station(self.PAGE, "Atlantis")
+
+    def test_global_model_has_the_same_shape(self):
+        data = dict(AIR, hourly={"time": ["2026-12-06T00:00", "2026-12-06T01:00"], "dust": [5, 40], "european_aqi": [20, 30], "olive_pollen": [1, 2]})
+        europe, world = (wx.json_part(n, data, NOW)[k] for n, k in (("air_quality", "air"), ("air_global", "air_global")))
+        self.assertEqual((world["aqi"], world["days"][0]["dust"]), (europe["aqi"], 40))
+        self.assertTrue("pollen" in europe and "pollen" not in world and "pollen" not in world["days"][0])
+        self.assertIn("domains=cams_global", wx.air_quality_url(model="cams_global"))
 
     def test_index_bands(self):
         for value, aqi in ((0, 0), (5, 20), (15, 40), (50, 60), (90, 80), (140, 100), (190, 120)):
@@ -439,7 +446,7 @@ class HttpTest(unittest.TestCase):
         self.assertIn("wind_speed_unit=ms", wx.forecast_url())
         self.assertIn("relative_humidity_2m", wx.forecast_url().split("hourly=")[1].split("&")[0])
         self.assertIn("latitude=34.7754", wx.forecast_url())
-        self.assertEqual(set(wx.sources()), {"forecast", "air_quality", "metar", "official", "warnings"})
+        self.assertEqual(set(wx.sources()), {"forecast", "air_quality", "air_global", "metar", "official", "warnings"})
         self.assertEqual([wx.optional(v) for v in ("off", "None", "-", "LCPH", "")], ["", "", "", "LCPH", ""])
 
 

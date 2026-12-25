@@ -134,7 +134,8 @@ Warnings are those of the country. An unknown place is 404.
 Open-Meteo model for the point, not station readings. It is fetched only when somebody asks, at most every 10 minutes per
 place; nothing is stored. 503 when the source does not answer.
 
-`air` is a model (CAMS of the EU's Copernicus programme, through Open-Meteo), `air_station` is measured: PM2.5, PM10,
+`air` is the European model (CAMS regional ensemble of the EU's Copernicus programme, 0.1°), `air_global` the CAMS global
+model (0.4°, no pollen), both through Open-Meteo; `air_station` is measured: PM2.5, PM10,
 ozone, NO2 and SO2 of the reference station named by `air_station` of the place (or `AIR_STATION`), with its `time`. The
 station values are hourly and not yet validated by the Department of Labour Inspection, which runs the stations. `aqi` is
 the European Air Quality Index with the 2025 bands in both, so they can be compared. It is `null` when the last

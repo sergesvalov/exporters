@@ -101,6 +101,7 @@ INTERVALS = {  # seconds between polls of each source (minimum 60)
     "warnings": int(setting("WARNINGS_SECONDS", "warnings_seconds", 900)),
     "kktc_station": 1800,  # hourly observations
     "air_station": 1800,  # hourly measurements
+    "air_global": 3600,
     "kktc_official": 3600,
     "kktc_warnings": 1800,
 }
@@ -683,6 +684,10 @@ def no_metrics(_m, _data):
 def json_part(name, data, now):
     if name in ("kktc_station", "kktc_official", "kktc_warnings"):
         return {name.split("_")[1]: data}
+    if name == "air_global":  # no pollen in the global model
+        air = json_air_quality(data)["air"]
+        return {name: {**{k: v for k, v in air.items() if k != "pollen"},
+                       "days": [{k: v for k, v in d.items() if k != "pollen"} for d in air["days"]]}}
     if name == "air_station":  # a silent station repeats its last hour
         return {name: data if now - data["time"] < AIR_STATION_MAX_AGE else None}
     if name == "warnings":
@@ -711,8 +716,10 @@ def forecast_url(place=HOME):
                  "wind_speed_10m_max,wind_gusts_10m_max,uv_index_max,sunrise,sunset,daylight_duration"})
 
 
-def air_quality_url(place=HOME):
+def air_quality_url(place=HOME, model="auto"):
+    """Model: auto (over Europe the CAMS regional ensemble, 0.1 degrees) or cams_global (0.4 degrees)."""
     return AIR_QUALITY_URL + "?" + urllib.parse.urlencode({
+        "domains": model,
         "latitude": place["latitude"], "longitude": place["longitude"], "timezone": TIMEZONE,
         "forecast_days": 4, "hourly": ",".join([*AIR_DAILY, *(k + "_pollen" for k in POLLEN)]),
         "current": ",".join(["european_aqi,pm10,pm2_5,dust,ozone,nitrogen_dioxide,aerosol_optical_depth",
@@ -760,6 +767,7 @@ def sources(place=HOME, warnings=True):
     out = {"forecast": (lambda: json.loads(http_get(forecast_url(place))), build_forecast)}
     if AIR_QUALITY:
         out["air_quality"] = (lambda: json.loads(http_get(air_quality_url(place))), build_air_quality)
+        out["air_global"] = (lambda: json.loads(http_get(air_quality_url(place, "cams_global"))), no_metrics)
     if place["metar"]:
         out["metar"] = (lambda: json.loads(http_get(METAR_URL + "?" + urllib.parse.urlencode(
             {"ids": place["metar"], "format": "json"})) or "[]"), build_metar)
@@ -885,7 +893,7 @@ class Poller:
         # a source without fresh data stays null: "no data" must not look like "no warnings"
         out = {"api": 1, "generated_at": round(now),
                "location": {**{k: self.place[k] for k in ("id", "name", "latitude", "longitude")}, "timezone": TIMEZONE},
-               "current": None, "hourly": [], "daily": [], "station": None, "air": None, "air_station": None, "official": None, "warnings": None,
+               "current": None, "hourly": [], "daily": [], "station": None, "air": None, "air_global": None, "air_station": None, "official": None, "warnings": None,
                "sources": {name: {"ok": ok, "updated": None if at is None else round(at)} for name, _, ok, at in snapshot}}
         for name, data, _, _ in snapshot:
             if data is not None:
@@ -934,13 +942,14 @@ class Places:
         for raw in PLACES if configured is None else configured:
             place = place_info(raw)
             if (place["latitude"], place["longitude"]) == (main.place["latitude"], main.place["longitude"]):
-                main.place = dict(main.place, id=place["id"], name=place["name"], region=place["region"])
+                main.place = dict(main.place, id=place["id"], name=place["name"], region=place["region"],
+                                  air_station=place["air_station"] or main.place["air_station"])
                 self.pollers[place["id"]] = main
             else:
                 self.pollers[place["id"]] = make(place)
         # Northern warnings are about the whole island too: every place gets them, the reader picks the services
         self.north = make_north(main.clock) if any(p.place.get("kktc_station") for p in self.pollers.values()) else None
-        self.listing = [{k: p.place[k] for k in ("id", "name", "region")} for p in self.pollers.values()]
+        self.listing = [{k: p.place[k] for k in ("id", "name", "region", "air_station")} for p in self.pollers.values()]
         self.past_locks = {id(p): threading.Lock() for p in [main, *self.pollers.values()]}
 
     def known(self, place_id):
