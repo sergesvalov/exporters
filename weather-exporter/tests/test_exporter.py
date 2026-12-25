@@ -367,10 +367,38 @@ class KktcTest(unittest.TestCase):
         self.assertEqual(wx.read_kktc_warnings("<html></html>"), [])
 
     def test_page_is_shared_by_places(self):
-        calls, pages = [], wx.SharedPage("x", 100)
+        calls, pages = [], wx.SharedPage(wx.KKTC_URL + "x", 100)
         with unittest.mock.patch.object(wx, "http_get", lambda url, accept: calls.append(url) or "page"):
             pages.get(), pages.get()
         self.assertEqual(calls, ["http://kktcmeteor.org/x"])
+
+
+class AirStationTest(unittest.TestCase):
+    PAGE = sample("sample_air_stations.html")
+
+    def test_station(self):
+        s = wx.read_air_station(self.PAGE, "Paphos - Traffic Station")
+        self.assertEqual((s["pm10"], s["pm2_5"], s["ozone"], s["nitrogen_dioxide"], s["sulphur_dioxide"]), (55.6, 28.4, 96.5, 8.7, 0.7))
+        self.assertEqual(s["time"], datetime(2026, 12, 25, 12, tzinfo=timezone.utc).timestamp())
+        self.assertEqual(s["aqi"], 48)
+        gas_only = wx.read_air_station(self.PAGE, "Ormidia Industrial Station")
+        self.assertEqual((gas_only["pm10"], gas_only["ozone"], gas_only["aqi"]), (None, 73.4, None))
+        with self.assertRaises(ValueError):
+            wx.read_air_station(self.PAGE, "Atlantis")
+
+    def test_index_bands(self):
+        for value, aqi in ((0, 0), (5, 20), (15, 40), (50, 60), (90, 80), (140, 100), (190, 120)):
+            self.assertEqual(wx.european_aqi({"pm2_5": value}), aqi)
+        self.assertEqual(wx.european_aqi({"pm2_5": 5, "pm10": 737}), round(100 + 20 * (737 - 195 - 75) / 75))
+
+    def test_summer_time(self):
+        for text, utc_hour in (("29/03/2026 02:00", 0), ("29/03/2026 04:00", 1), ("01/07/2026 14:00", 11), ("25/10/2026 05:00", 3)):
+            self.assertEqual(datetime.fromtimestamp(wx.cyprus_time(text), timezone.utc).hour, utc_hour, text)
+
+    def test_silent_station_is_null(self):
+        data = {"time": NOW - 3600}
+        self.assertEqual(wx.json_part("air_station", data, NOW), {"air_station": data})
+        self.assertEqual(wx.json_part("air_station", data, NOW + 3 * 3600), {"air_station": None})
 
 
 class HttpTest(unittest.TestCase):

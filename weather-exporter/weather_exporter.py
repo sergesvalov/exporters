@@ -20,7 +20,7 @@ no metrics.
 
 Settings: environment variables (see README.md): PORT (9878), LISTEN_ADDRESS, LOCATION_NAME,
 LATITUDE, LONGITUDE, TIMEZONE, FORECAST_DAYS, FORECAST_HOURS, METAR_STATION, WMO_CITY_ID,
-METEOALARM_COUNTRY, METEOALARM_AREAS, AIR_QUALITY, <SOURCE>_SECONDS, REQUEST_TIMEOUT; `off` turns a
+AIR_STATION, METEOALARM_COUNTRY, METEOALARM_AREAS, AIR_QUALITY, <SOURCE>_SECONDS, REQUEST_TIMEOUT; `off` turns a
 source off. Each may also come from a JSON file named by CONFIG_FILE (keys in lower case); the
 environment wins.
 """
@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 
 def load_config(path):
@@ -88,6 +88,7 @@ FORECAST_DAYS = min(16, max(1, int(setting("FORECAST_DAYS", "forecast_days", 7))
 FORECAST_HOURS = min(168, max(1, int(setting("FORECAST_HOURS", "forecast_hours", 48))))
 METAR_STATION = optional(setting("METAR_STATION", "metar_station", "LCPH")).upper()
 WMO_CITY_ID = optional(setting("WMO_CITY_ID", "wmo_city_id", "1442"))
+AIR_STATION = optional(setting("AIR_STATION", "air_station", ""))
 METEOALARM_COUNTRY = optional(setting("METEOALARM_COUNTRY", "meteoalarm_country", "cyprus")).lower()
 METEOALARM_AREAS = [a.lower() for a in as_list(setting("METEOALARM_AREAS", "meteoalarm_areas", []))]
 AIR_QUALITY = as_bool(setting("AIR_QUALITY", "air_quality", "true"))
@@ -99,6 +100,7 @@ INTERVALS = {  # seconds between polls of each source (minimum 60)
     "official": int(setting("OFFICIAL_SECONDS", "official_seconds", 3600)),
     "warnings": int(setting("WARNINGS_SECONDS", "warnings_seconds", 900)),
     "kktc_station": 1800,  # hourly observations
+    "air_station": 1800,  # hourly measurements
     "kktc_official": 3600,
     "kktc_warnings": 1800,
 }
@@ -113,6 +115,7 @@ FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 AIR_QUALITY_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
 METAR_URL = "https://aviationweather.gov/api/data/metar"
 WMO_URL = "https://worldweather.wmo.int/en/json/{}_en.json"
+CYPRUS_AIR_URL = "https://www.airquality.dli.mlsi.gov.cy/"  # Department of Labour Inspection, reference stations
 KKTC_URL = "http://kktcmeteor.org/"  # no HTTPS there
 METEOALARM_URL = "https://feeds.meteoalarm.org/feeds/meteoalarm-legacy-atom-{}"
 FEED_ACCEPT = "application/atom+xml, application/xml;q=0.9, */*;q=0.8"
@@ -526,11 +529,13 @@ def place_info(p):
     return {"id": str(p["id"]), "name": str(p.get("name") or p["id"]), "region": str(p.get("region") or ""),
             "latitude": float(p["latitude"]), "longitude": float(p["longitude"]),
             "metar": optional(p.get("metar") or "").upper(), "wmo_city": optional(p.get("wmo_city") or ""),
-            "kktc_station": str(p.get("kktc_station") or ""), "kktc_forecast": str(p.get("kktc_forecast") or "")}
+            "kktc_station": str(p.get("kktc_station") or ""), "kktc_forecast": str(p.get("kktc_forecast") or ""),
+            "air_station": optional(p.get("air_station") or "")}
 
 
 HOME = {"id": "", "name": LOCATION_NAME, "region": "", "latitude": LATITUDE, "longitude": LONGITUDE,
-        "metar": METAR_STATION, "wmo_city": WMO_CITY_ID, "kktc_station": "", "kktc_forecast": ""}
+        "metar": METAR_STATION, "wmo_city": WMO_CITY_ID, "kktc_station": "", "kktc_forecast": "",
+        "air_station": AIR_STATION}
 
 
 # --- Northern Cyprus: the KKTC Meteoroloji Dairesi publishes its data as HTML tables -----------
@@ -596,22 +601,79 @@ def read_kktc_forecast(page, town):
     raise ValueError(f"no forecast for {town} on the page")
 
 
-class SharedPage:
-    """One page serves all northern places: fetched once per interval, whoever asks."""
+# --- Republic of Cyprus: the government's reference stations, one page for all of them -----------
+# European Air Quality Index, bands of 2025 (EEA): upper bounds of the levels, hourly means in ug/m3
+EAQI = {"pm2_5": (5, 15, 50, 90, 140), "pm10": (15, 45, 120, 195, 270), "nitrogen_dioxide": (10, 25, 60, 100, 150),
+        "ozone": (60, 100, 120, 160, 180), "sulphur_dioxide": (20, 40, 125, 190, 275)}
+AIR_LABELS = {"PM₁₀": "pm10", "PM₂.₅": "pm2_5", "O₃": "ozone", "NO₂": "nitrogen_dioxide", "SO₂": "sulphur_dioxide"}
+AIR_STATION_MAX_AGE = 3 * 3600
 
-    def __init__(self, path, seconds):
-        self.path, self.seconds, self.lock, self.at, self.text = path, seconds, threading.Lock(), None, ""
+
+def european_aqi(values):
+    """The worst of the pollutants, 20 points a level, as Open-Meteo counts it; None without particles."""
+    if values.get("pm2_5") is None and values.get("pm10") is None:
+        return None
+    worst = 0
+    for name, bounds in EAQI.items():
+        value = values.get(name)
+        if value is None:
+            continue
+        low = 0
+        for level, high in enumerate(bounds):
+            if value <= high or high == bounds[-1]:
+                worst = max(worst, 20 * level + 20 * (value - low) / (high - low))
+                break
+            low = high
+    return round(worst)
+
+
+def cyprus_time(text):
+    """"25/12/2026 14:00" of the island's clocks -> Unix time; the image has no time zone database."""
+    at = datetime.strptime(text, "%d/%m/%Y %H:%M").replace(tzinfo=timezone.utc)
+
+    def last_sunday(month):  # the clocks change at 01:00 UTC
+        day = datetime(at.year, month, 31, 1, tzinfo=timezone.utc)
+        return day - timedelta(days=(day.weekday() + 1) % 7)
+    winter = at - timedelta(hours=2)
+    summer = last_sunday(3) <= winter < last_sunday(10)
+    return (winter - timedelta(hours=1) if summer else winter).timestamp()
+
+
+def read_air_station(page, station):
+    """Measurements of one station; a pollutant it does not measure is None."""
+    for part in page.split("stations-overview-title")[1:]:
+        title, _, rest = part.partition("</h4>")
+        if html.unescape(title.partition(">")[2]).strip() != station:
+            continue
+        found = re.findall(r'pollutant-label">\s*([^<:]+):\s*</span>\s*<span class="[^"]*pollutant-value">([^<]*)<', rest)
+        # "Not Measured" is no number; an instrument near zero may report a small negative value
+        values = {AIR_LABELS[k.strip()]: leading_number(v) for k, v in found if k.strip() in AIR_LABELS}
+        values = {k: None if v is None else max(0.0, v) for k, v in values.items()}
+        at = re.search(r"Updated on:\s*(\d\d/\d\d/\d{4} \d\d:\d\d)", rest)
+        if not at:
+            break
+        return {"service": "dli", "id": station, "time": cyprus_time(at[1]), "aqi": european_aqi(values),
+                **{k: values.get(k) for k in EAQI}}
+    raise ValueError(f"no air quality station {station} on the page")
+
+
+class SharedPage:
+    """One page serves all places of a source: fetched once per interval, whoever asks."""
+
+    def __init__(self, url, seconds):
+        self.url, self.seconds, self.lock, self.at, self.text = url, seconds, threading.Lock(), None, ""
 
     def get(self):
         with self.lock:
             if self.at is None or time.monotonic() - self.at >= self.seconds:
-                self.text = http_get(KKTC_URL + self.path, "text/html")
+                self.text = http_get(self.url, "text/html")
                 self.at = time.monotonic()
             return self.text
 
 
-KKTC_STATIONS = SharedPage("sondurumlar/kktc-geneltablo", INTERVALS["kktc_station"] - 60)
-KKTC_FORECAST = SharedPage("tahminler/3gundetayli", INTERVALS["kktc_official"] - 60)
+KKTC_STATIONS = SharedPage(KKTC_URL + "sondurumlar/kktc-geneltablo", INTERVALS["kktc_station"] - 60)
+KKTC_FORECAST = SharedPage(KKTC_URL + "tahminler/3gundetayli", INTERVALS["kktc_official"] - 60)
+CYPRUS_AIR = SharedPage(CYPRUS_AIR_URL, INTERVALS["air_station"] - 60)
 
 
 def no_metrics(_m, _data):
@@ -621,6 +683,8 @@ def no_metrics(_m, _data):
 def json_part(name, data, now):
     if name in ("kktc_station", "kktc_official", "kktc_warnings"):
         return {name.split("_")[1]: data}
+    if name == "air_station":  # a silent station repeats its last hour
+        return {name: data if now - data["time"] < AIR_STATION_MAX_AGE else None}
     if name == "warnings":
         return {"warnings": read_warnings(data, now)}
     if name == "official":
@@ -705,6 +769,8 @@ def sources(place=HOME, warnings=True):
         out["kktc_station"] = (lambda: read_kktc_station(KKTC_STATIONS.get(), place["kktc_station"]), no_metrics)
     if place["kktc_forecast"]:
         out["kktc_official"] = (lambda: read_kktc_forecast(KKTC_FORECAST.get(), place["kktc_forecast"]), no_metrics)
+    if place["air_station"]:
+        out["air_station"] = (lambda: read_air_station(CYPRUS_AIR.get(), place["air_station"]), no_metrics)
     if METEOALARM_COUNTRY and warnings:
         # MeteoAlarm answers 406 to a bare "application/atom+xml" or "application/xml"
         out["warnings"] = (lambda: http_get(METEOALARM_URL.format(urllib.parse.quote(METEOALARM_COUNTRY)),
@@ -819,7 +885,7 @@ class Poller:
         # a source without fresh data stays null: "no data" must not look like "no warnings"
         out = {"api": 1, "generated_at": round(now),
                "location": {**{k: self.place[k] for k in ("id", "name", "latitude", "longitude")}, "timezone": TIMEZONE},
-               "current": None, "hourly": [], "daily": [], "station": None, "air": None, "official": None, "warnings": None,
+               "current": None, "hourly": [], "daily": [], "station": None, "air": None, "air_station": None, "official": None, "warnings": None,
                "sources": {name: {"ok": ok, "updated": None if at is None else round(at)} for name, _, ok, at in snapshot}}
         for name, data, _, _ in snapshot:
             if data is not None:

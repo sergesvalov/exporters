@@ -48,6 +48,7 @@ All settings are environment variables. They can also come from a JSON file name
 | `FORECAST_DAYS` | `7` | Days of the daily forecast (1-16). |
 | `FORECAST_HOURS` | `48` | Hours of the hourly forecast (1-168). |
 | `AIR_QUALITY` | `on` | `off` turns the air quality source off. |
+| `AIR_STATION` | | Name of a [Cyprus air quality station](https://www.airquality.dli.mlsi.gov.cy/), such as `Paphos - Traffic Station`; empty = none. Only in the JSON. |
 | `METAR_STATION` | `LCPH` | ICAO code of the airport whose METAR to read; `off` = none. |
 | `WMO_CITY_ID` | `1442` | City of the official forecast: the number in its page address on worldweather.wmo.int; `off` = none. |
 | `METEOALARM_COUNTRY` | `cyprus` | Country feed of MeteoAlarm (`feeds.meteoalarm.org/feeds/meteoalarm-legacy-atom-<country>`); `off` = none. |
@@ -132,6 +133,12 @@ Warnings are those of the country. An unknown place is 404.
 `time`, `date`, `temperature`, `humidity`, `precipitation`, `wind_speed`, `wind_gust`, `aqi` and `dust`. This is the
 Open-Meteo model for the point, not station readings. It is fetched only when somebody asks, at most every 10 minutes per
 place; nothing is stored. 503 when the source does not answer.
+
+`air` is a model (CAMS of the EU's Copernicus programme, through Open-Meteo), `air_station` is measured: PM2.5, PM10,
+ozone, NO2 and SO2 of the reference station named by `air_station` of the place (or `AIR_STATION`), with its `time`. The
+station values are hourly and not yet validated by the Department of Labour Inspection, which runs the stations. `aqi` is
+the European Air Quality Index with the 2025 bands in both, so they can be compared. It is `null` when the last
+measurement is older than 3 hours. One page is read for all stations, at most every half an hour.
 
 ## Grafana dashboard
 
