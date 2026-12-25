@@ -53,6 +53,7 @@ All settings are environment variables. They can also come from a JSON file name
 | `METEOALARM_COUNTRY` | `cyprus` | Country feed of MeteoAlarm (`feeds.meteoalarm.org/feeds/meteoalarm-legacy-atom-<country>`); `off` = none. |
 | `METEOALARM_AREAS` | empty (all) | Areas of that country to keep, comma-separated, as in the feed's `cap:areaDesc`. |
 | `FORECAST_SECONDS`, `AIR_QUALITY_SECONDS`, `METAR_SECONDS`, `OFFICIAL_SECONDS`, `WARNINGS_SECONDS` | `900`, `3600`, `600`, `3600`, `900` | Poll interval of each source, seconds (minimum 60). |
+| `PLACES` | empty | Other places for `/api/weather`, see [JSON for apps](#json-for-apps). |
 | `REQUEST_TIMEOUT` | `20` | Request timeout, seconds. |
 
 Each source keeps its last good data; a source that fails is retried after 5 minutes and its data
@@ -115,6 +116,17 @@ Exporter: `weather_up` (1 while the forecast is fresh) and, per `source`, `weath
 (0-100) and Unix seconds; `date` is a local date. A source without fresh data is `null`, so "no
 warnings" (`[]`) differs from "warnings unknown" (`null`). Without a fresh forecast the answer is
 503. The document is rebuilt at most every 30 seconds.
+
+Warnings concern the whole island, so with `PLACES` every place gets those of both services (`service` is `meteoalarm`
+or `kktc`), and `warning_sources` says which services have fresh data.
+
+`PLACES` adds other places: a JSON list (or `places` in the config file) of objects with `id`,
+`name`, `latitude`, `longitude` and optional `region`, `metar`, `wmo_city`. For Northern Cyprus
+`kktc_station` and `kktc_forecast` name a row in the station and three-day forecast tables of the
+[KKTC Meteoroloji Dairesi](http://kktcmeteor.org/). Then
+`/api/weather?place=<id>` answers for that place and every document lists them all in `places`. Other
+places are fetched only when somebody asks, with the same poll intervals; they have no metrics.
+Warnings are those of the country. An unknown place is 404.
 
 ## Grafana dashboard
 

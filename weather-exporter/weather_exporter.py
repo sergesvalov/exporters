@@ -14,7 +14,9 @@ image is plain python:alpine.
 
 The last snapshot of every source is served on /metrics; a source that keeps failing is dropped
 after three of its intervals. /health answers 200 while the forecast source is fresh.
-/api/weather serves the same data as one JSON document for apps and widgets.
+/api/weather serves the same data as one JSON document for apps and widgets. With PLACES set,
+/api/weather?place=<id> does so for other places too: they are fetched when somebody asks, and have
+no metrics.
 
 Settings: environment variables (see README.md): PORT (9878), LISTEN_ADDRESS, LOCATION_NAME,
 LATITUDE, LONGITUDE, TIMEZONE, FORECAST_DAYS, FORECAST_HOURS, METAR_STATION, WMO_CITY_ID,
@@ -35,7 +37,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 
 def load_config(path):
@@ -95,14 +97,20 @@ INTERVALS = {  # seconds between polls of each source (minimum 60)
     "metar": int(setting("METAR_SECONDS", "metar_seconds", 600)),
     "official": int(setting("OFFICIAL_SECONDS", "official_seconds", 3600)),
     "warnings": int(setting("WARNINGS_SECONDS", "warnings_seconds", 900)),
+    "kktc_station": 1800,  # hourly observations
+    "kktc_official": 3600,
+    "kktc_warnings": 1800,
 }
 API_CACHE_SECONDS = 30  # /api/weather is rebuilt at most this often, however many clients ask
+PLACES = setting("PLACES", "places", [])  # other places of /api/weather, see README.md
+PLACES = json.loads(PLACES) if isinstance(PLACES, str) else PLACES
 RETRY_SECONDS = 300  # after a failure, try again this soon (or at the normal interval, if sooner)
 
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 AIR_QUALITY_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
 METAR_URL = "https://aviationweather.gov/api/data/metar"
 WMO_URL = "https://worldweather.wmo.int/en/json/{}_en.json"
+KKTC_URL = "http://kktcmeteor.org/"  # no HTTPS there
 METEOALARM_URL = "https://feeds.meteoalarm.org/feeds/meteoalarm-legacy-atom-{}"
 FEED_ACCEPT = "application/atom+xml, application/xml;q=0.9, */*;q=0.8"
 
@@ -375,7 +383,7 @@ def read_warnings(xml_text, now):
         if expires is not None and expires <= now:
             continue
         level, kind = warning_level_type(html.unescape(e.findtext(A + "title") or ""), e.findtext(CAP + "severity"))
-        out.append({"area": area, "level": level, "type": kind, "onset": onset, "expires": expires})
+        out.append({"service": "meteoalarm", "area": area, "level": level, "type": kind, "onset": onset, "expires": expires})
     return out
 
 
@@ -419,7 +427,7 @@ CURRENT = {"temperature_2m": "temperature", "apparent_temperature": "apparent_te
            "weather_code": "code", "cloud_cover": "cloud_cover", "pressure_msl": "pressure",
            "wind_speed_10m": "wind_speed", "wind_direction_10m": "wind_direction", "wind_gusts_10m": "wind_gust",
            "uv_index": "uv_index", "is_day": "is_day"}
-HOURLY = {"temperature_2m": "temperature", "apparent_temperature": "apparent_temperature",
+HOURLY = {"temperature_2m": "temperature", "relative_humidity_2m": "humidity", "apparent_temperature": "apparent_temperature",
           "precipitation": "precipitation", "precipitation_probability": "precipitation_probability",
           "weather_code": "code", "wind_speed_10m": "wind_speed", "wind_gusts_10m": "wind_gust",
           "uv_index": "uv_index", "is_day": "is_day"}
@@ -454,12 +462,33 @@ def json_forecast(data):
             "daily": json_rows(data.get("daily"), DAILY, offset, "date")}
 
 
+AIR_DAILY = {"european_aqi": "aqi", "pm10": "pm10", "pm2_5": "pm2_5", "dust": "dust"}
+POLLEN = ("alder", "birch", "grass", "mugwort", "olive", "ragweed")  # grains per cubic metre, Europe only
+
+
+def daily_max(hourly, field):
+    """Highest hourly value of every local date."""
+    out = {}
+    for when, value in zip(hourly.get("time") or [], hourly.get(field) or []):
+        value = number(value)
+        if value is not None:
+            out[when[:10]] = max(value, out.get(when[:10], value))
+    return out
+
+
 def json_air_quality(data):
     v = Values()
     build_air_quality(v, data)
-    return {"air": v.pick({"weather_air_quality_index": "aqi",
-                           **{f"weather_air_{f}_micrograms_per_cubic_meter": f
-                              for f in ("pm10", "pm2_5", "dust", "ozone", "nitrogen_dioxide")}})}
+    air = v.pick({"weather_air_quality_index": "aqi",
+                  **{f"weather_air_{f}_micrograms_per_cubic_meter": f
+                     for f in ("pm10", "pm2_5", "dust", "ozone", "nitrogen_dioxide")}})
+    current, hourly = data.get("current") or {}, data.get("hourly") or {}
+    air["pollen"] = {k: number(current.get(k + "_pollen")) for k in POLLEN}
+    highest = {key: daily_max(hourly, field) for field, key in AIR_DAILY.items()}
+    pollen = {k: daily_max(hourly, k + "_pollen") for k in POLLEN}
+    air["days"] = [{"date": d, **{key: highest[key].get(d) for key in highest}, "pollen": {k: pollen[k].get(d) for k in POLLEN}}
+                   for d in sorted({when[:10] for when in hourly.get("time") or []})]
+    return {"air": air}
 
 
 def json_metar(data):
@@ -470,7 +499,7 @@ def json_metar(data):
                       "weather_wind_direction_degrees": "wind_direction", "weather_pressure_msl_hpa": "pressure",
                       "weather_visibility_meters": "visibility"})
     info = next(labels for name, _, labels in v.items if name == "weather_metar_info")
-    return {"station": {"id": info["station"], "name": info["name"], **station}}
+    return {"station": {"service": "metar", "id": info["station"], "name": info["name"], **station}}
 
 
 def json_official(data, now):
@@ -486,10 +515,109 @@ def json_official(data, now):
             day.update(date=labels["date"], weather=labels["weather"])
         else:
             day["temperature_max" if "_max_" in name else "temperature_min"] = value
-    return {"official": {"issued": issued, "days": list(days.values())}}
+    return {"official": {"service": "wmo", "issued": issued, "days": list(days.values())}}
+
+
+def place_info(p):
+    """A configured place with its defaults; without metar / wmo_city these sources are off."""
+    return {"id": str(p["id"]), "name": str(p.get("name") or p["id"]), "region": str(p.get("region") or ""),
+            "latitude": float(p["latitude"]), "longitude": float(p["longitude"]),
+            "metar": optional(p.get("metar") or "").upper(), "wmo_city": optional(p.get("wmo_city") or ""),
+            "kktc_station": str(p.get("kktc_station") or ""), "kktc_forecast": str(p.get("kktc_forecast") or "")}
+
+
+HOME = {"id": "", "name": LOCATION_NAME, "region": "", "latitude": LATITUDE, "longitude": LONGITUDE,
+        "metar": METAR_STATION, "wmo_city": WMO_CITY_ID, "kktc_station": "", "kktc_forecast": ""}
+
+
+# --- Northern Cyprus: the KKTC Meteoroloji Dairesi publishes its data as HTML tables -----------
+KKTC_SKY = {"A": "Fine", "AB": "Mainly Fine", "PB": "Partly Cloudy", "CB": "Cloudy", "HY": "Light Rain", "Y": "Rain",
+            "KY": "Heavy Rain", "HSY": "Light Showers", "MSY": "Light Showers", "SY": "Showers", "KSY": "Heavy Showers",
+            "GSY": "Thunderstorms", "GGS": "Thunderstorms", "KGY": "Thunderstorms", "KGSY": "Thunderstorms",
+            "HKY": "Light Snow", "K": "Snow", "KY-K": "Snow", "SIS": "Fog", "PUS": "Haze", "TOZ": "Dust", "RZG": "Windy"}
+
+
+def html_rows(page):
+    """Table rows of a page as lists of cell texts; an icon counts as the text [name]."""
+    out = []
+    for row in re.findall(r"<tr\b.*?</tr>", page, re.S | re.I):
+        cells = []
+        for cell in re.findall(r"<t[hd]\b[^>]*>(.*?)</t[hd]>", row, re.S | re.I):
+            icon = re.search(r'ICON/\w+/([\w-]+)\.\w+"', cell)
+            text = " ".join(html.unescape(re.sub(r"<[^>]+>", " ", cell)).split())
+            cells.append(f"[{icon.group(1)}]" if icon and not text else text)
+        out.append(cells)
+    return out
+
+
+def leading_number(text):
+    m = re.match(r"-?\d+(?:[.,]\d+)?", text.strip())
+    return number(m.group(0).replace(",", ".")) if m else None
+
+
+def read_kktc_station(page, station):
+    """A row of the observations table: station, time (UTC), icon, sky, temperature, humidity, pressure, visibility, wind."""
+    for c in html_rows(page):
+        if len(c) >= 9 and c[0] == station:
+            at = datetime.strptime(c[1], "%d.%m.%Y %H:%M").replace(tzinfo=timezone.utc).timestamp()
+            direction, speed = re.search(r"\((\d+)\)", c[8]), re.search(r"(\d+(?:[.,]\d+)?)\s*kt", c[8])
+            sky = leading_number(c[7])
+            return {"service": "kktc", "id": station, "name": station, "time": at, "temperature": leading_number(c[4]),
+                    "wind_speed": scaled(speed.group(1).replace(",", "."), KNOT) if speed else None, "wind_gust": None,
+                    "wind_direction": number(direction.group(1)) if direction else None,
+                    "pressure": leading_number(c[6]), "visibility": None if sky is None else sky * 1000}
+    raise ValueError(f"no station {station} on the page")
+
+
+def read_kktc_warnings(page):
+    """The ticker of current warnings on every page of the site: plain Turkish text, no level or time."""
+    ticker = re.search(r"<marquee\b.*?</marquee>", page, re.S | re.I)
+    texts = [" ".join(html.unescape(re.sub(r"<[^>]+>", " ", a)).split())[:200]
+             for a in re.findall(r"<a\b[^>]*>(.*?)</a>", ticker.group(0) if ticker else "", re.S | re.I)]
+    return [{"service": "kktc", "area": "", "level": "", "type": "", "onset": None, "expires": None, "text": x}
+            for x in dict.fromkeys(texts) if x]
+
+
+def read_kktc_forecast(page, town):
+    """The three-day table: a header row with the dates, then town and icon, min, max of every day."""
+    dates = []
+    for c in html_rows(page):
+        found = [m.group(0) for m in (re.match(r"\d\d\.\d\d\.\d{4}", x) for x in c) if m]
+        if found:
+            dates = [datetime.strptime(d, "%d.%m.%Y").date().isoformat() for d in found]
+        elif dates and c and c[0] == town and len(c) >= 1 + 3 * len(dates):
+            days = [{"date": d, "weather": KKTC_SKY.get(c[1 + 3 * i].strip("[]"), ""),
+                     "temperature_min": leading_number(c[2 + 3 * i]), "temperature_max": leading_number(c[3 + 3 * i])}
+                    for i, d in enumerate(dates)]
+            return {"service": "kktc", "town": town, "issued": None, "days": days}
+    raise ValueError(f"no forecast for {town} on the page")
+
+
+class SharedPage:
+    """One page serves all northern places: fetched once per interval, whoever asks."""
+
+    def __init__(self, path, seconds):
+        self.path, self.seconds, self.lock, self.at, self.text = path, seconds, threading.Lock(), None, ""
+
+    def get(self):
+        with self.lock:
+            if self.at is None or time.monotonic() - self.at >= self.seconds:
+                self.text = http_get(KKTC_URL + self.path, "text/html")
+                self.at = time.monotonic()
+            return self.text
+
+
+KKTC_STATIONS = SharedPage("sondurumlar/kktc-geneltablo", INTERVALS["kktc_station"] - 60)
+KKTC_FORECAST = SharedPage("tahminler/3gundetayli", INTERVALS["kktc_official"] - 60)
+
+
+def no_metrics(_m, _data):
+    pass
 
 
 def json_part(name, data, now):
+    if name in ("kktc_station", "kktc_official", "kktc_warnings"):
+        return {name.split("_")[1]: data}
     if name == "warnings":
         return {"warnings": read_warnings(data, now)}
     if name == "official":
@@ -505,9 +633,9 @@ def http_get(url, accept="application/json"):
         return resp.read().decode("utf-8")
 
 
-def forecast_url():
+def forecast_url(place=HOME):
     return FORECAST_URL + "?" + urllib.parse.urlencode({
-        "latitude": LATITUDE, "longitude": LONGITUDE, "timezone": TIMEZONE, "wind_speed_unit": "ms",
+        "latitude": place["latitude"], "longitude": place["longitude"], "timezone": TIMEZONE, "wind_speed_unit": "ms",
         "forecast_days": FORECAST_DAYS, "forecast_hours": FORECAST_HOURS,
         "current": "temperature_2m,relative_humidity_2m,apparent_temperature,dew_point_2m,precipitation,weather_code,"
                    "cloud_cover,pressure_msl,wind_speed_10m,wind_direction_10m,wind_gusts_10m,uv_index,is_day",
@@ -516,23 +644,29 @@ def forecast_url():
                  "wind_speed_10m_max,wind_gusts_10m_max,uv_index_max,sunrise,sunset,daylight_duration"})
 
 
-def air_quality_url():
+def air_quality_url(place=HOME):
     return AIR_QUALITY_URL + "?" + urllib.parse.urlencode({
-        "latitude": LATITUDE, "longitude": LONGITUDE, "timezone": TIMEZONE,
-        "current": "european_aqi,pm10,pm2_5,dust,ozone,nitrogen_dioxide,aerosol_optical_depth"})
+        "latitude": place["latitude"], "longitude": place["longitude"], "timezone": TIMEZONE,
+        "forecast_days": 4, "hourly": ",".join([*AIR_DAILY, *(k + "_pollen" for k in POLLEN)]),
+        "current": ",".join(["european_aqi,pm10,pm2_5,dust,ozone,nitrogen_dioxide,aerosol_optical_depth",
+                             *(k + "_pollen" for k in POLLEN)])})
 
 
-def sources():
+def sources(place=HOME, warnings=True):
     """name -> (fetch() -> raw data, build(metrics, data)) for the enabled sources."""
-    out = {"forecast": (lambda: json.loads(http_get(forecast_url())), build_forecast)}
+    out = {"forecast": (lambda: json.loads(http_get(forecast_url(place))), build_forecast)}
     if AIR_QUALITY:
-        out["air_quality"] = (lambda: json.loads(http_get(air_quality_url())), build_air_quality)
-    if METAR_STATION:
+        out["air_quality"] = (lambda: json.loads(http_get(air_quality_url(place))), build_air_quality)
+    if place["metar"]:
         out["metar"] = (lambda: json.loads(http_get(METAR_URL + "?" + urllib.parse.urlencode(
-            {"ids": METAR_STATION, "format": "json"})) or "[]"), build_metar)
-    if WMO_CITY_ID:
-        out["official"] = (lambda: json.loads(http_get(WMO_URL.format(urllib.parse.quote(WMO_CITY_ID)))), build_official)
-    if METEOALARM_COUNTRY:
+            {"ids": place["metar"], "format": "json"})) or "[]"), build_metar)
+    if place["wmo_city"]:
+        out["official"] = (lambda: json.loads(http_get(WMO_URL.format(urllib.parse.quote(place["wmo_city"])))), build_official)
+    if place["kktc_station"]:
+        out["kktc_station"] = (lambda: read_kktc_station(KKTC_STATIONS.get(), place["kktc_station"]), no_metrics)
+    if place["kktc_forecast"]:
+        out["kktc_official"] = (lambda: read_kktc_forecast(KKTC_FORECAST.get(), place["kktc_forecast"]), no_metrics)
+    if METEOALARM_COUNTRY and warnings:
         # MeteoAlarm answers 406 to a bare "application/atom+xml" or "application/xml"
         out["warnings"] = (lambda: http_get(METEOALARM_URL.format(urllib.parse.quote(METEOALARM_COUNTRY)),
                                             FEED_ACCEPT), build_warnings)
@@ -552,13 +686,15 @@ class Source:
 
 
 class Poller:
-    def __init__(self, source_map=None, clock=time.time):
+    def __init__(self, source_map=None, clock=time.time, place=HOME):
+        self.place = place
         source_map = sources() if source_map is None else source_map
         self.sources = [Source(n, f, b, INTERVALS.get(n, 900)) for n, (f, b) in source_map.items()]
         self.clock = clock
         self.lock = threading.Lock()
         self.temperatures = {}  # model time -> temperature, the last hour
         self.api_cache, self.api_lock = (0.0, None), threading.Lock()
+        self.refresh_lock = threading.Lock()
 
     def poll(self, src):
         now = self.clock()
@@ -592,6 +728,26 @@ class Poller:
             if self.clock() >= src.next_at:
                 self.poll(src)
 
+    def refresh(self, wait=6.0):
+        # Simultaneous readers of a new place wait for the first one instead of finding it empty
+        with self.refresh_lock:
+            self.refresh_due(wait)
+
+    def refresh_due(self, wait):
+        """On-demand poll: due sources in parallel. The forecast is waited for; the others get `wait`
+        seconds, a slower answer is there for the next request."""
+        started, threads = time.monotonic(), []
+        with self.lock:
+            due = [s for s in self.sources if self.clock() >= s.next_at]
+            for s in due:
+                s.next_at = self.clock() + RETRY_SECONDS  # nobody else starts it meanwhile
+        for s in due:
+            threads.append((s, threading.Thread(target=self.poll, args=(s,), daemon=True)))
+            threads[-1][1].start()
+        for s, th in threads:
+            limit = REQUEST_TIMEOUT if s.name == "forecast" and s.data is None else wait
+            th.join(max(0.0, limit - (time.monotonic() - started)))
+
     def run(self):
         while True:
             self.poll_due()
@@ -611,13 +767,19 @@ class Poller:
                 self.api_cache = (now, body)
             return body
 
+    def fresh(self, name):
+        """Data of one source, or None when it is off or out of date."""
+        now = self.clock()
+        with self.lock:
+            return next((s.data for s in self.sources if s.name == name and s.fresh(now)), None)
+
     def build_api(self, now):
         with self.lock:
             snapshot = [(s.name, s.data if s.fresh(now) else None, s.ok, s.success_at) for s in self.sources]
             temperatures = dict(self.temperatures)
         # a source without fresh data stays null: "no data" must not look like "no warnings"
         out = {"api": 1, "generated_at": round(now),
-               "location": {"name": LOCATION_NAME, "latitude": LATITUDE, "longitude": LONGITUDE, "timezone": TIMEZONE},
+               "location": {**{k: self.place[k] for k in ("id", "name", "latitude", "longitude")}, "timezone": TIMEZONE},
                "current": None, "hourly": [], "daily": [], "station": None, "air": None, "official": None, "warnings": None,
                "sources": {name: {"ok": ok, "updated": None if at is None else round(at)} for name, _, ok, at in snapshot}}
         for name, data, _, _ in snapshot:
@@ -655,13 +817,62 @@ class Poller:
         return status.render() + merged.render(), self.healthy()
 
 
-def make_handler(poller):
+class Places:
+    """The JSON documents of all places. The main one is polled on schedule, the others on demand."""
+
+    def __init__(self, main, configured=None, make=None, make_north=None):
+        self.main, self.pollers = main, {}
+        make = make or (lambda place: Poller(sources(place, warnings=False), main.clock, place))
+        make_north = make_north or (lambda clock: Poller(
+            {"kktc_warnings": (lambda: read_kktc_warnings(KKTC_STATIONS.get()), no_metrics)}, clock))
+        for raw in PLACES if configured is None else configured:
+            place = place_info(raw)
+            if (place["latitude"], place["longitude"]) == (main.place["latitude"], main.place["longitude"]):
+                main.place = dict(main.place, id=place["id"], name=place["name"], region=place["region"])
+                self.pollers[place["id"]] = main
+            else:
+                self.pollers[place["id"]] = make(place)
+        # Northern warnings are about the whole island too: every place gets them, the reader picks the services
+        self.north = make_north(main.clock) if any(p.place.get("kktc_station") for p in self.pollers.values()) else None
+        self.listing = [{k: p.place[k] for k in ("id", "name", "region")} for p in self.pollers.values()]
+
+    def known(self, place_id):
+        return not place_id or place_id in self.pollers
+
+    def document(self, place_id=""):
+        poller = self.pollers.get(place_id, self.main)
+        if poller is not self.main:
+            poller.refresh()
+        body = poller.api()
+        if body is None or not self.listing:
+            return body
+        doc = json.loads(body)
+        doc["places"] = self.listing
+        feed = self.main.fresh("warnings")
+        known = {"meteoalarm": None if feed is None else read_warnings(feed, self.main.clock())}
+        if self.north:
+            self.north.refresh(wait=3)
+            known["kktc"] = self.north.fresh("kktc_warnings")
+        doc["warning_sources"] = {service: found is not None for service, found in known.items()}
+        found = [w for w in known.values() if w is not None]
+        doc["warnings"] = sum(found, []) if found else None
+        return json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
+
+
+def make_handler(poller, places=None):
+    places = places or Places(poller, [])
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path.startswith("/metrics"):
                 self._send(200, poller.metrics()[0], "text/plain; version=0.0.4; charset=utf-8")
             elif self.path.split("?")[0] == "/api/weather":
-                body = poller.api()
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                place_id = (query.get("place") or [""])[0]
+                if not places.known(place_id):
+                    self._send(404, '{"error":"unknown place"}', "application/json; charset=utf-8")
+                    return
+                body = places.document(place_id)
                 self._send(503 if body is None else 200, body or '{"error":"no fresh forecast"}',
                            "application/json; charset=utf-8")
             elif self.path.startswith("/health"):
@@ -690,7 +901,7 @@ def main():
         + ", ".join(f"{s.name} every {s.interval}s" for s in poller.sources)
         + f", listening on {LISTEN_ADDRESS}:{PORT}")
     threading.Thread(target=poller.run, daemon=True).start()
-    ThreadingHTTPServer((LISTEN_ADDRESS, PORT), make_handler(poller)).serve_forever()
+    ThreadingHTTPServer((LISTEN_ADDRESS, PORT), make_handler(poller, Places(poller))).serve_forever()
 
 
 if __name__ == "__main__":
