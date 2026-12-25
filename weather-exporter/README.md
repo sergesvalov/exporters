@@ -123,7 +123,8 @@ or `kktc`), and `warning_sources` says which services have fresh data.
 
 `PLACES` adds other places: a JSON list (or `places` in the config file) of objects with `id`,
 `name`, `latitude`, `longitude` and optional `region`, `metar`, `wmo_city`. For Northern Cyprus
-`kktc_station` and `kktc_forecast` name a row in the station and three-day forecast tables of the
+`timezone` is needed outside the main time zone. For Russia `roshydromet_area` (`Москва`) replaces the Cypriot warnings by those of
+[Roshydromet](https://meteoinfo.ru/). `kktc_station` and `kktc_forecast` name a row in the station and three-day forecast tables of the
 [KKTC Meteoroloji Dairesi](http://kktcmeteor.org/). Then
 `/api/weather?place=<id>` answers for that place and every document lists them all in `places`. Other
 places are fetched only when somebody asks, with the same poll intervals; they have no metrics.
@@ -134,6 +135,11 @@ Warnings are those of the country. An unknown place is 404.
 Open-Meteo model for the point, not station readings. It is fetched only when somebody asks, at most every 10 minutes per
 place; nothing is stored. 503 when the source does not answer.
 
+Northern warnings come in Turkish; `text_ru` is their machine translation by [MyMemory](https://mymemory.translated.net/) (only that public
+text is sent, each one once), `null` when it does not answer.
+`dust_waves` of a model are the spells with 150 µg/m³ of dust or more (`start`, `end`, `peak`; `null` = outside the series), of
+`air_station` the measured ones, PM10 of 120 or more, kept in memory for three days.
+`air_silam` is [SILAM](https://silam.fmi.fi/) of the Finnish Meteorological Institute (0.1°, Europe up to 45° E, no key), index counted here.
 `air` is the European model (CAMS regional ensemble of the EU's Copernicus programme, 0.1°), `air_global` the CAMS global
 model (0.4°, no pollen), both through Open-Meteo; `air_station` is measured: PM2.5, PM10,
 ozone, NO2 and SO2 of the reference station named by `air_station` of the place (or `AIR_STATION`), with its `time`. The

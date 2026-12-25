@@ -339,7 +339,7 @@ class PlacesTest(unittest.TestCase):
 
     def test_sources_of_a_place(self):
         place = wx.place_info(self.CONFIGURED[1])
-        self.assertEqual(set(wx.sources(place, warnings=False)), {"forecast", "air_quality", "air_global", "metar"})
+        self.assertEqual(set(wx.sources(place, warnings=False)), {"forecast", "air_quality", "air_global", "air_silam", "metar"})
         self.assertIn("latitude=35.3364", wx.forecast_url(place))
         self.assertEqual(place["metar"], "LCEN")
 
@@ -408,6 +408,109 @@ class AirStationTest(unittest.TestCase):
         self.assertEqual(wx.json_part("air_station", data, NOW + 3 * 3600), {"air_station": None})
 
 
+class TranslatorTest(unittest.TestCase):
+    def test_every_text_is_asked_once(self):
+        asked, clock = [], [0.0]
+
+        def fetch(text):
+            asked.append(text)
+            if text == "bad":
+                raise OSError("no network")
+            return "same" if text == "odd" else "Ожидается &quot;шторм&quot;"
+        tr = wx.Translator(fetch, lambda: clock[0])
+        self.assertEqual([tr("fırtına"), tr("fırtına"), tr("bad"), tr("bad"), tr("odd")], ['Ожидается "шторм"'] * 2 + [None] * 3)
+        self.assertEqual(asked, ["fırtına", "bad", "odd"])
+        clock[0] = 3600
+        tr("bad")
+        self.assertEqual(asked[-1], "bad")
+        self.assertEqual(wx.translated([{"text": "fırtına"}], tr), [{"text": "fırtına", "text_ru": 'Ожидается "шторм"'}])
+
+
+class DustTest(unittest.TestCase):
+    def test_waves(self):
+        def run(*values):
+            return wx.waves([(i * 3600, v) for i, v in enumerate(values)], 150)
+        self.assertEqual(run(10, 200, 400, 20, 160, 10, 10), [{"start": 3600, "end": 5 * 3600, "peak": 400}])
+        self.assertEqual(run(200, 10, 10, 10), [{"start": None, "end": 3600, "peak": 200}])
+        self.assertEqual(run(10, 200, 10), [{"start": 3600, "end": None, "peak": 200}])  # an hour is not an end yet
+        self.assertEqual(run(10, None, 20), [])
+
+    def test_station_log(self):
+        log = wx.StationLog()
+        for hour, pm10 in ((0, 50), (1, 300), (1, 300), (2, None), (3, 60), (4, 50)):
+            got = log.add({"id": "Paphos", "time": hour * 3600.0, "pm10": pm10})
+        self.assertEqual(got["dust_waves"], [{"start": 3600, "end": 7200, "peak": 300}])
+        self.assertEqual(log.add({"id": "Paphos", "time": 90 * 3600.0, "pm10": 5})["dust_waves"], [])
+
+
+class StationReadingTest(unittest.TestCase):
+    def test_all_stations_are_logged(self):
+        page = sample("sample_air_stations.html")
+        page += page.replace("Paphos - Traffic Station", "Nicosia - Traffic Station")
+        old = wx.PLACES
+        wx.PLACES = [{"air_station": "Nicosia - Traffic Station"}, {"air_station": "No such"}, {}]
+        try:
+            self.assertEqual(wx.station_reading("Paphos - Traffic Station", page)["id"], "Paphos - Traffic Station")
+            self.assertIn("Nicosia - Traffic Station", wx.STATION_LOG.hours)
+            with self.assertRaises(ValueError):
+                wx.station_reading("No such", page)
+        finally:
+            wx.PLACES = old
+
+
+class RussiaTest(unittest.TestCase):
+    FEED = """<feed xmlns="http://www.w3.org/2005/Atom">
+      <entry><id>https://meteoinfo.ru/a.xml</id><summary type="text">Москва: Туман (уровень опасности 2 из 3)</summary></entry>
+      <entry><id>https://meteoinfo.ru/b.xml</id><summary type="text">Московская обл.: Туман (уровень опасности 1 из 3)</summary></entry>
+      <entry><id>https://elsewhere.example/c.xml</id><summary type="text">Москва: Ветер (уровень опасности 3 из 3)</summary></entry></feed>"""
+    CAP = """<alert xmlns="urn:oasis:names:tc:emergency:cap:1.2"><status>Actual</status><msgType>Alert</msgType><info><event>Туман</event>
+      <onset>2026-12-06T09:00:00-00:00</onset><expires>2026-12-06T18:00:00-00:00</expires><description>Видимость 500 м.</description>
+      <area><areaDesc>Москва</areaDesc></area></info></alert>"""
+
+    def test_warnings(self):
+        self.assertEqual(wx.roshydromet_links(self.FEED, "Москва"), [("https://meteoinfo.ru/a.xml", "orange")])
+        w = wx.read_roshydromet(self.CAP, "orange")
+        self.assertEqual((w["service"], w["area"], w["level"], w["type"], w["text"]), ("roshydromet", "Москва", "orange", "туман", "Видимость 500 м."))
+        self.assertEqual(w["expires"] - w["onset"], 9 * 3600)
+        self.assertIsNone(wx.read_roshydromet(self.CAP.replace(">Alert<", ">Cancel<"), "red"))
+
+    def test_moscow_has_its_own_warnings_and_time_zone(self):
+        clock = [float(NOW)]
+        moscow = {"id": "ru-moscow", "name": "Москва", "region": "Россия", "latitude": 55.7558, "longitude": 37.6173,
+                  "timezone": "Europe/Moscow", "roshydromet_area": "Москва", "air_station": ""}
+        self.assertIn("timezone=Europe%2FMoscow", wx.forecast_url(wx.place_info(moscow)))
+        self.assertIn("timezone=Europe%2FMoscow", wx.history_url(wx.FORECAST_URL, wx.HISTORY, wx.place_info(moscow)))
+        main = wx.Poller({"forecast": (lambda: FORECAST, wx.build_forecast),
+                          "warnings": (lambda: WARNINGS, lambda m, d: wx.build_warnings(m, d, NOW))}, clock=lambda: clock[0])
+        main.poll_due()
+        fog = wx.read_roshydromet(self.CAP, "orange")
+        places = wx.Places(main, [moscow], lambda p: wx.Poller(
+            {"forecast": (lambda: FORECAST, wx.build_forecast), "roshydromet": (lambda: [fog], wx.no_metrics)}, main.clock, p))
+        doc = json.loads(places.document("ru-moscow"))
+        self.assertEqual((doc["warnings"], doc["warning_sources"], doc["location"]["timezone"]), ([fog], {"roshydromet": True}, "Europe/Moscow"))
+
+    def test_silam(self):
+        names = list(wx.SILAM)
+        head = "time,station,latitude[unit=\"degrees_north\"]," + ",".join(f'{n}[unit="x"]' for n in names)
+        rows = [f"2026-12-06T{h:02}:00:00Z,x,55.7," + ",".join("-9.9999898E14" if n == "cnc_SO2_gas" else "1.0E-6" if "gas" in n else "3.0E-8"
+                                                               for n in names) for h in range(24)]
+        hours = wx.read_silam("\n".join([head, *rows]))
+        self.assertEqual(len(hours), 24)
+        air = wx.json_silam(hours, hours[12][0] + 60, 3 * 3600)
+        self.assertEqual((air["pm2_5"], air["dust"], air["nitrogen_dioxide"], air["ozone"], air["aqi"]), (30.0, 90.0, 46.0, 48.0, 52))
+        self.assertNotIn("sulphur_dioxide", air)
+        self.assertEqual([d["date"] for d in air["days"]], ["2026-12-06", "2026-12-07"])  # Moscow is three hours ahead
+        with self.assertRaises(ValueError):
+            wx.json_silam(hours, hours[-1][0] + 9000, 0)
+        self.assertIn("var=cnc_PM2_5&var=cnc_PM10", wx.silam_url(wx.HOME, NOW))
+        with self.assertRaises(ValueError):
+            wx.read_silam("<html>")
+
+    def test_pollen_mean_needs_a_whole_day(self):
+        hourly = {"time": [f"2026-04-01T{h:02}:00" for h in range(24)] + ["2026-04-02T00:00"], "birch_pollen": [0, 100] * 12 + [500]}
+        self.assertEqual(wx.daily_mean(hourly, "birch_pollen"), {"2026-04-01": 50.0})
+
+
 class HttpTest(unittest.TestCase):
     def test_metrics_and_health_endpoints(self):
         poller = wx.Poller({"forecast": (lambda: FORECAST, wx.build_forecast)}, clock=lambda: NOW)
@@ -446,7 +549,7 @@ class HttpTest(unittest.TestCase):
         self.assertIn("wind_speed_unit=ms", wx.forecast_url())
         self.assertIn("relative_humidity_2m", wx.forecast_url().split("hourly=")[1].split("&")[0])
         self.assertIn("latitude=34.7754", wx.forecast_url())
-        self.assertEqual(set(wx.sources()), {"forecast", "air_quality", "air_global", "metar", "official", "warnings"})
+        self.assertEqual(set(wx.sources()), {"forecast", "air_quality", "air_global", "air_silam", "metar", "official", "warnings"})
         self.assertEqual([wx.optional(v) for v in ("off", "None", "-", "LCPH", "")], ["", "", "", "LCPH", ""])
 
 

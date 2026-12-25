@@ -24,6 +24,8 @@ AIR_STATION, METEOALARM_COUNTRY, METEOALARM_AREAS, AIR_QUALITY, <SOURCE>_SECONDS
 source off. Each may also come from a JSON file named by CONFIG_FILE (keys in lower case); the
 environment wins.
 """
+import csv
+import io
 import html
 import json
 import math
@@ -38,7 +40,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 
 def load_config(path):
@@ -102,6 +104,8 @@ INTERVALS = {  # seconds between polls of each source (minimum 60)
     "kktc_station": 1800,  # hourly observations
     "air_station": 1800,  # hourly measurements
     "air_global": 3600,
+    "air_silam": 10800,  # computed once a day, a slow server
+    "roshydromet": 1800,
     "kktc_official": 3600,
     "kktc_warnings": 1800,
 }
@@ -117,6 +121,9 @@ AIR_QUALITY_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
 METAR_URL = "https://aviationweather.gov/api/data/metar"
 WMO_URL = "https://worldweather.wmo.int/en/json/{}_en.json"
 CYPRUS_AIR_URL = "https://www.airquality.dli.mlsi.gov.cy/"  # Department of Labour Inspection, reference stations
+SILAM_URL = "https://thredds.silam.fmi.fi/thredds/ncss/grid/silam_europe_v6_1_1/silam_europe_v6_1_1_best.ncd"
+ROSHYDROMET_URL = "https://meteoinfo.ru/hmc-output/cap/cap-feed/ru/atom.xml"  # in the WMO register of alerting authorities
+TRANSLATE_URL = "https://api.mymemory.translated.net/get"  # keyless, 5000 characters a day
 KKTC_URL = "http://kktcmeteor.org/"  # no HTTPS there
 METEOALARM_URL = "https://feeds.meteoalarm.org/feeds/meteoalarm-legacy-atom-{}"
 FEED_ACCEPT = "application/atom+xml, application/xml;q=0.9, */*;q=0.8"
@@ -483,6 +490,35 @@ def daily_max(hourly, field):
     return out
 
 
+DUST_HIGH = 150  # micrograms per cubic metre of the model's dust; the clients call it "much dust"
+PM10_HIGH = 120  # of a station, where the European index turns "poor"
+WAVE_GAP = 2 * 3600  # a shorter lull does not end a wave
+
+
+def waves(points, high):
+    """[(hour, value)] -> spells of high values. start is None when the series begins inside a spell, end is
+    None while it lasts at the end of the series."""
+    points = sorted((t, v) for t, v in points if t is not None and v is not None)
+    out = []
+    for t, v in points:
+        if v < high:
+            continue
+        if out and t - out[-1]["last"] <= WAVE_GAP:
+            out[-1].update(last=t, peak=max(out[-1]["peak"], round(v)))
+        else:
+            out.append({"start": None if t == points[0][0] else t, "last": t, "peak": round(v)})
+    return [{"start": w["start"], "end": w["last"] + 3600 if points[-1][0] - w["last"] >= WAVE_GAP else None, "peak": w["peak"]} for w in out]
+
+
+def daily_mean(hourly, field):
+    """Mean of every local date with most of its hours."""
+    days = {}
+    for when, value in zip(hourly.get("time") or [], hourly.get(field) or []):
+        if number(value) is not None:
+            days.setdefault(when[:10], []).append(number(value))
+    return {d: round(sum(v) / len(v), 1) for d, v in days.items() if len(v) >= 18}
+
+
 def json_air_quality(data):
     v = Values()
     build_air_quality(v, data)
@@ -492,9 +528,12 @@ def json_air_quality(data):
     current, hourly = data.get("current") or {}, data.get("hourly") or {}
     air["pollen"] = {k: number(current.get(k + "_pollen")) for k in POLLEN}
     highest = {key: daily_max(hourly, field) for field, key in AIR_DAILY.items()}
-    pollen = {k: daily_max(hourly, k + "_pollen") for k in POLLEN}
-    air["days"] = [{"date": d, **{key: highest[key].get(d) for key in highest}, "pollen": {k: pollen[k].get(d) for k in POLLEN}}
-                   for d in sorted({when[:10] for when in hourly.get("time") or []})]
+    pollen, mean = ({k: of(hourly, k + "_pollen") for k in POLLEN} for of in (daily_max, daily_mean))
+    air["days"] = [{"date": d, **{key: highest[key].get(d) for key in highest}, "pollen": {k: pollen[k].get(d) for k in POLLEN},
+                    "pollen_mean": {k: mean[k].get(d) for k in POLLEN}}
+                   for d in sorted({when[:10] for when in hourly.get("time") or []}) if d >= str(current.get("time") or "")[:10]]
+    offset = data.get("utc_offset_seconds")
+    air["dust_waves"] = waves(((local_ts(t, offset), number(v)) for t, v in zip(hourly.get("time") or [], hourly.get("dust") or [])), DUST_HIGH)
     return {"air": air}
 
 
@@ -531,12 +570,13 @@ def place_info(p):
             "latitude": float(p["latitude"]), "longitude": float(p["longitude"]),
             "metar": optional(p.get("metar") or "").upper(), "wmo_city": optional(p.get("wmo_city") or ""),
             "kktc_station": str(p.get("kktc_station") or ""), "kktc_forecast": str(p.get("kktc_forecast") or ""),
-            "air_station": optional(p.get("air_station") or "")}
+            "air_station": optional(p.get("air_station") or ""),
+            "timezone": str(p.get("timezone") or TIMEZONE), "roshydromet_area": str(p.get("roshydromet_area") or "")}
 
 
 HOME = {"id": "", "name": LOCATION_NAME, "region": "", "latitude": LATITUDE, "longitude": LONGITUDE,
         "metar": METAR_STATION, "wmo_city": WMO_CITY_ID, "kktc_station": "", "kktc_forecast": "",
-        "air_station": AIR_STATION}
+        "air_station": AIR_STATION, "timezone": TIMEZONE, "roshydromet_area": ""}
 
 
 # --- Northern Cyprus: the KKTC Meteoroloji Dairesi publishes its data as HTML tables -----------
@@ -585,6 +625,44 @@ def read_kktc_warnings(page):
              for a in re.findall(r"<a\b[^>]*>(.*?)</a>", ticker.group(0) if ticker else "", re.S | re.I)]
     return [{"service": "kktc", "area": "", "level": "", "type": "", "onset": None, "expires": None, "text": x}
             for x in dict.fromkeys(texts) if x]
+
+
+class Translator:
+    """Turkish -> Russian for the northern warnings. Every text is asked for once; without an answer it stays Turkish."""
+
+    def __init__(self, fetch=None, clock=time.monotonic):
+        self.fetch, self.clock, self.lock = fetch or self.ask, clock, threading.Lock()
+        self.known, self.failed = {}, {}
+
+    @staticmethod
+    def ask(text):
+        answer = json.loads(http_get(TRANSLATE_URL + "?" + urllib.parse.urlencode({"q": text, "langpair": "tr|ru"})))
+        if str(answer.get("responseStatus")) != "200":
+            raise ValueError(f"translation refused: {answer.get('responseStatus')}")
+        return answer["responseData"]["translatedText"]
+
+    def __call__(self, text):
+        with self.lock:
+            if text not in self.known and self.clock() - self.failed.get(text, -1e9) >= 3600:
+                try:
+                    found = " ".join(html.unescape(self.fetch(text)).split())[:400]
+                    if not re.search("[а-яё]", found, re.I):
+                        raise ValueError("the answer is not Russian")
+                    self.known[text] = found
+                except Exception as e:  # noqa: BLE001 - the original is good enough
+                    self.failed[text] = self.clock()
+                    log(f"translation failed: {type(e).__name__}: {e}")
+                for memory in (self.known, self.failed):
+                    while len(memory) > 200:
+                        del memory[next(iter(memory))]
+            return self.known.get(text)
+
+
+TRANSLATE = Translator()
+
+
+def translated(warnings, translate=None):
+    return [{**w, "text_ru": (translate or TRANSLATE)(w["text"])} for w in warnings]
 
 
 def read_kktc_forecast(page, town):
@@ -658,6 +736,98 @@ def read_air_station(page, station):
     raise ValueError(f"no air quality station {station} on the page")
 
 
+# --- SILAM: the model of the Finnish Meteorological Institute, 0.1 degrees, Europe up to 45 E ------
+SILAM = {"cnc_PM2_5": ("pm2_5", 1e9), "cnc_PM10": ("pm10", 1e9),  # kg/m3 -> micrograms
+         # the size bins up to 10 micrometres: cnc_dust has the coarser bin too and exceeds PM10
+         "cnc_dust_m_30": ("dust", 1e9), "cnc_dust_m1_5": ("dust", 1e9), "cnc_dust_m6_0": ("dust", 1e9),
+         "cnc_NO2_gas": ("nitrogen_dioxide", 46.0e6), "cnc_O3_gas": ("ozone", 48.0e6), "cnc_SO2_gas": ("sulphur_dioxide", 64.0e6)}  # mole/m3
+
+
+def silam_url(place, now):
+    """The lowest layer (its middle is at 12.5 m) from the last local midnight, whatever the zone, for four days."""
+    start = datetime.fromtimestamp(now, timezone.utc).replace(minute=0, second=0, microsecond=0)
+    day = "%Y-%m-%dT%H:%M:%SZ"
+    return SILAM_URL + "?" + urllib.parse.urlencode([*(("var", v) for v in SILAM),
+        ("latitude", place["latitude"]), ("longitude", place["longitude"]), ("vertCoord", 12.5), ("accept", "csv"),
+        ("time_start", (start - timedelta(hours=24)).strftime(day)), ("time_end", (start + timedelta(hours=84)).strftime(day))])
+
+
+def read_silam(text):
+    """CSV -> [(Unix time, {pollutant: micrograms per cubic metre})]"""
+    out = []
+    for row in csv.DictReader(io.StringIO(text)):
+        values = {}
+        for column, value in row.items():
+            name, factor = SILAM.get((column or "").split("[")[0], (None, 0))
+            value = number(value)
+            if name and value is not None and value > -1:  # the fill value is -1e15
+                values[name] = values.get(name, 0.0) + max(0.0, value * factor)
+        if values:
+            out.append((parse_time(row["time"]), values))
+    if not out:
+        raise ValueError("unexpected response: no values")
+    return out
+
+
+def json_silam(hours, now, offset):
+    """The same document as of the other models, without pollen; the days are local."""
+    at, current = min(hours, key=lambda h: abs(h[0] - now))
+    if abs(at - now) > 5400:
+        raise ValueError("the forecast does not reach the present hour")
+    days = {}
+    for when, values in hours:
+        date = datetime.fromtimestamp(when + offset, timezone.utc).strftime("%Y-%m-%d")
+        days.setdefault(date, []).append({**values, "aqi": european_aqi(values)})
+    today = datetime.fromtimestamp(now + offset, timezone.utc).strftime("%Y-%m-%d")
+
+    def highest(rows, key):
+        found = [row[key] for row in rows if row.get(key) is not None]
+        return round(max(found), 1) if found else None
+    return {"aqi": european_aqi(current), **{k: round(v, 1) for k, v in current.items()},
+            "dust_waves": waves(((t, v.get("dust")) for t, v in hours), DUST_HIGH),
+            "days": [{"date": d, **{k: highest(rows, k) for k in AIR_DAILY.values()}} for d, rows in sorted(days.items()) if d >= today]}
+
+
+# --- Roshydromet: one feed for all Russia, the dates are in a CAP document of each warning --------
+def roshydromet_links(feed, area):
+    """[(document address, level)] of the area; the summary reads 'area: event (уровень опасности 1 из 3)'."""
+    root = ET.fromstring(feed)
+    if root.tag != A + "feed":
+        raise ValueError("unexpected response: not an Atom feed")
+    out = []
+    for e in root.findall(A + "entry"):
+        summary, link = e.findtext(A + "summary") or "", e.findtext(A + "id") or ""
+        level = re.search(r"опасности (\d)", summary)
+        if summary.startswith(area + ":") and link.startswith("https://meteoinfo.ru/"):
+            out.append((link, {"2": "orange", "3": "red"}.get(level[1] if level else "", "yellow")))
+    return out
+
+
+def read_roshydromet(document, level):
+    """One CAP document -> a warning, or None when it is cancelled or a test."""
+    root = ET.fromstring(document)
+    info = root.find(CAP + "info")
+    if info is None or root.findtext(CAP + "msgType") == "Cancel" or root.findtext(CAP + "status") != "Actual":
+        return None
+    return {"service": "roshydromet", "area": info.findtext(f"{CAP}area/{CAP}areaDesc") or "", "level": level,
+            "type": (info.findtext(CAP + "event") or "").strip().lower(), "text": (info.findtext(CAP + "description") or "").strip(),
+            "onset": parse_time(info.findtext(CAP + "onset") or info.findtext(CAP + "effective")),
+            "expires": parse_time(info.findtext(CAP + "expires"))}
+
+
+class RoshydrometArea:
+    """Warnings of one area; a document never changes, so each is read once."""
+
+    def __init__(self, area):
+        self.area, self.documents = area, {}
+
+    def __call__(self):
+        links = roshydromet_links(ROSHYDROMET.get(), self.area)
+        self.documents = {link: self.documents.get(link) or http_get(link, FEED_ACCEPT) for link, _ in links}
+        found = [read_roshydromet(self.documents[link], level) for link, level in links]
+        return [w for i, w in enumerate(found) if w and w not in found[:i]]
+
+
 class SharedPage:
     """One page serves all places of a source: fetched once per interval, whoever asks."""
 
@@ -667,27 +837,66 @@ class SharedPage:
     def get(self):
         with self.lock:
             if self.at is None or time.monotonic() - self.at >= self.seconds:
-                self.text = http_get(self.url, "text/html")
+                self.text = http_get(self.url, "text/html, " + FEED_ACCEPT)
                 self.at = time.monotonic()
             return self.text
 
 
 KKTC_STATIONS = SharedPage(KKTC_URL + "sondurumlar/kktc-geneltablo", INTERVALS["kktc_station"] - 60)
 KKTC_FORECAST = SharedPage(KKTC_URL + "tahminler/3gundetayli", INTERVALS["kktc_official"] - 60)
+ROSHYDROMET = SharedPage(ROSHYDROMET_URL, INTERVALS["roshydromet"] - 60)
 CYPRUS_AIR = SharedPage(CYPRUS_AIR_URL, INTERVALS["air_station"] - 60)
+
+
+class StationLog:
+    """PM10 of the stations by the hour for three days: the page has the last hour only. Kept in memory."""
+
+    def __init__(self):
+        self.lock, self.hours = threading.Lock(), {}
+
+    def add(self, reading):
+        with self.lock:
+            hours = self.hours.setdefault(reading["id"], {})
+            if reading.get("pm10") is not None:
+                hours[reading["time"]] = reading["pm10"]
+            for t in [t for t in hours if t < reading["time"] - 72 * 3600]:
+                del hours[t]
+            return {**reading, "dust_waves": waves(hours.items(), PM10_HIGH)}
+
+
+STATION_LOG = StationLog()
+
+
+def station_reading(station, page=None):
+    """The station of a place. The other stations of the page are logged as well: their places may be opened later."""
+    page, own = page or CYPRUS_AIR.get(), None
+    for name in dict.fromkeys([station, *(str(p["air_station"]) for p in PLACES if p.get("air_station"))]):
+        try:
+            reading = STATION_LOG.add(read_air_station(page, name))
+        except ValueError:
+            if name == station:
+                raise
+            continue
+        if name == station:
+            own = reading
+    return own
 
 
 def no_metrics(_m, _data):
     pass
 
 
-def json_part(name, data, now):
+def json_part(name, data, now, offset=0):
+    if name == "air_silam":
+        return {name: json_silam(data, now, offset)}
     if name in ("kktc_station", "kktc_official", "kktc_warnings"):
         return {name.split("_")[1]: data}
+    if name == "roshydromet":
+        return {}  # Places.document adds the warnings
     if name == "air_global":  # no pollen in the global model
         air = json_air_quality(data)["air"]
         return {name: {**{k: v for k, v in air.items() if k != "pollen"},
-                       "days": [{k: v for k, v in d.items() if k != "pollen"} for d in air["days"]]}}
+                       "days": [{k: v for k, v in d.items() if not k.startswith("pollen")} for d in air["days"]]}}
     if name == "air_station":  # a silent station repeats its last hour
         return {name: data if now - data["time"] < AIR_STATION_MAX_AGE else None}
     if name == "warnings":
@@ -698,16 +907,16 @@ def json_part(name, data, now):
 
 
 # --- Sources ----------------------------------------------------------------------------------
-def http_get(url, accept="application/json"):
+def http_get(url, accept="application/json", timeout=None):
     req = urllib.request.Request(url, headers={"User-Agent": f"weather-exporter/{__version__} (+https://github.com/sergesvalov/exporters)",
                                                "Accept": accept})
-    with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
+    with urllib.request.urlopen(req, timeout=timeout or REQUEST_TIMEOUT) as resp:
         return resp.read().decode("utf-8")
 
 
 def forecast_url(place=HOME):
     return FORECAST_URL + "?" + urllib.parse.urlencode({
-        "latitude": place["latitude"], "longitude": place["longitude"], "timezone": TIMEZONE, "wind_speed_unit": "ms",
+        "latitude": place["latitude"], "longitude": place["longitude"], "timezone": place["timezone"], "wind_speed_unit": "ms",
         "forecast_days": FORECAST_DAYS, "forecast_hours": FORECAST_HOURS,
         "current": "temperature_2m,relative_humidity_2m,apparent_temperature,dew_point_2m,precipitation,weather_code,"
                    "cloud_cover,pressure_msl,wind_speed_10m,wind_direction_10m,wind_gusts_10m,uv_index,is_day",
@@ -720,7 +929,8 @@ def air_quality_url(place=HOME, model="auto"):
     """Model: auto (over Europe the CAMS regional ensemble, 0.1 degrees) or cams_global (0.4 degrees)."""
     return AIR_QUALITY_URL + "?" + urllib.parse.urlencode({
         "domains": model,
-        "latitude": place["latitude"], "longitude": place["longitude"], "timezone": TIMEZONE,
+        "latitude": place["latitude"], "longitude": place["longitude"], "timezone": place["timezone"],
+        "past_days": 1,  # a dust wave that began yesterday has its start
         "forecast_days": 4, "hourly": ",".join([*AIR_DAILY, *(k + "_pollen" for k in POLLEN)]),
         "current": ",".join(["european_aqi,pm10,pm2_5,dust,ozone,nitrogen_dioxide,aerosol_optical_depth",
                              *(k + "_pollen" for k in POLLEN)])})
@@ -733,7 +943,7 @@ HISTORY_AIR = {"european_aqi": "aqi", "dust": "dust"}
 
 def history_url(base, names, place=HOME):
     return base + "?" + urllib.parse.urlencode({
-        "latitude": place["latitude"], "longitude": place["longitude"], "timezone": TIMEZONE, "wind_speed_unit": "ms",
+        "latitude": place["latitude"], "longitude": place["longitude"], "timezone": place["timezone"], "wind_speed_unit": "ms",
         "past_days": HISTORY_DAYS, "forecast_days": 1, "hourly": ",".join(names)})
 
 
@@ -768,6 +978,7 @@ def sources(place=HOME, warnings=True):
     if AIR_QUALITY:
         out["air_quality"] = (lambda: json.loads(http_get(air_quality_url(place))), build_air_quality)
         out["air_global"] = (lambda: json.loads(http_get(air_quality_url(place, "cams_global"))), no_metrics)
+        out["air_silam"] = (lambda: read_silam(http_get(silam_url(place, time.time()), "text/csv, text/plain", 60)), no_metrics)
     if place["metar"]:
         out["metar"] = (lambda: json.loads(http_get(METAR_URL + "?" + urllib.parse.urlencode(
             {"ids": place["metar"], "format": "json"})) or "[]"), build_metar)
@@ -777,8 +988,10 @@ def sources(place=HOME, warnings=True):
         out["kktc_station"] = (lambda: read_kktc_station(KKTC_STATIONS.get(), place["kktc_station"]), no_metrics)
     if place["kktc_forecast"]:
         out["kktc_official"] = (lambda: read_kktc_forecast(KKTC_FORECAST.get(), place["kktc_forecast"]), no_metrics)
+    if place["roshydromet_area"]:
+        out["roshydromet"] = (RoshydrometArea(place["roshydromet_area"]), no_metrics)
     if place["air_station"]:
-        out["air_station"] = (lambda: read_air_station(CYPRUS_AIR.get(), place["air_station"]), no_metrics)
+        out["air_station"] = (lambda: station_reading(place["air_station"]), no_metrics)
     if METEOALARM_COUNTRY and warnings:
         # MeteoAlarm answers 406 to a bare "application/atom+xml" or "application/xml"
         out["warnings"] = (lambda: http_get(METEOALARM_URL.format(urllib.parse.quote(METEOALARM_COUNTRY)),
@@ -892,13 +1105,14 @@ class Poller:
             temperatures = dict(self.temperatures)
         # a source without fresh data stays null: "no data" must not look like "no warnings"
         out = {"api": 1, "generated_at": round(now),
-               "location": {**{k: self.place[k] for k in ("id", "name", "latitude", "longitude")}, "timezone": TIMEZONE},
-               "current": None, "hourly": [], "daily": [], "station": None, "air": None, "air_global": None, "air_station": None, "official": None, "warnings": None,
+               "location": {**{k: self.place[k] for k in ("id", "name", "latitude", "longitude")}, "timezone": self.place["timezone"]},
+               "current": None, "hourly": [], "daily": [], "station": None, "air": None, "air_global": None, "air_silam": None, "air_station": None, "official": None, "warnings": None,
                "sources": {name: {"ok": ok, "updated": None if at is None else round(at)} for name, _, ok, at in snapshot}}
+        offset = next((d.get("utc_offset_seconds") or 0 for name, d, _, _ in snapshot if name == "forecast" and d), 0)
         for name, data, _, _ in snapshot:
             if data is not None:
                 try:
-                    out.update(json_part(name, data, now))
+                    out.update(json_part(name, data, now, offset))
                 except Exception as e:  # one odd source must not take the others down
                     log(f"{name}: no JSON: {type(e).__name__}: {e}")
         cur = out["current"]
@@ -938,7 +1152,7 @@ class Places:
         self.fetch_past, self.past = fetch_past, {}
         make = make or (lambda place: Poller(sources(place, warnings=False), main.clock, place))
         make_north = make_north or (lambda clock: Poller(
-            {"kktc_warnings": (lambda: read_kktc_warnings(KKTC_STATIONS.get()), no_metrics)}, clock))
+            {"kktc_warnings": (lambda: translated(read_kktc_warnings(KKTC_STATIONS.get())), no_metrics)}, clock))
         for raw in PLACES if configured is None else configured:
             place = place_info(raw)
             if (place["latitude"], place["longitude"]) == (main.place["latitude"], main.place["longitude"]):
@@ -964,6 +1178,13 @@ class Places:
             return body
         doc = json.loads(body)
         doc["places"] = self.listing
+        if poller.place.get("roshydromet_area"):  # the Cypriot services do not concern it
+            own, now = poller.fresh("roshydromet"), self.main.clock()
+            doc["warning_sources"] = {"roshydromet": own is not None}
+            doc["warnings"] = None if own is None else [w for w in own if w["expires"] is None or w["expires"] > now]
+            if doc["official"]:
+                doc["official"]["service"] = "roshydromet"
+            return json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
         feed = self.main.fresh("warnings")
         known = {"meteoalarm": None if feed is None else read_warnings(feed, self.main.clock())}
         if self.north:
