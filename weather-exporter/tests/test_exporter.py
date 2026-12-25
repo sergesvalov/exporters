@@ -409,6 +409,14 @@ class AirStationTest(unittest.TestCase):
 
 
 class TranslatorTest(unittest.TestCase):
+    def test_cypriot_towns_get_their_usual_names(self):
+        text = "Girne'de ve İskele, GaziMağusa bölgelerinde fırtına"
+        self.assertEqual(wx.usual_towns(text, "en"), "Kyrenia'de ve Trikomo, Famagusta bölgelerinde fırtına")
+        self.assertEqual(wx.usual_towns(text, "ru"), "Kyrenia'de ve İskele, Famagusta bölgelerinde fırtına")
+        asked = []
+        wx.Translator(lambda q, s, t: asked.append(q) or "storm")("Girne", "tr", "en")
+        self.assertEqual(asked, ["Kyrenia"])
+
     def test_every_text_is_asked_once(self):
         asked, clock = [], [0.0]
 

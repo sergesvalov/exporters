@@ -630,6 +630,17 @@ def read_kktc_warnings(page):
 LETTERS = {"ru": "[а-яё]", "en": "[a-z]", "el": "[α-ωά-ώ]"}  # an answer in another script is no translation
 
 
+# Turkish names of Cypriot towns, replaced before translation: the translator knows the usual names and inflects them.
+CYPRUS_TOWNS = {"Lefkoşa": "Nicosia", "Girne": "Kyrenia", "Gazimağusa": "Famagusta", "Mağusa": "Famagusta", "İskele": "Trikomo",
+                "Güzelyurt": "Morphou", "Lefke": "Lefka", "Dipkarpaz": "Rizokarpaso", "Yeni Erenköy": "Yialousa", "Yenierenköy": "Yialousa"}
+CYPRUS_TOWN = re.compile(r"\b(" + "|".join(CYPRUS_TOWNS) + r")\b")
+
+
+def usual_towns(text, target):
+    """Trikomo keeps its Turkish name in Russian: that is how the people living there call it."""
+    return CYPRUS_TOWN.sub(lambda m: m[1] if target == "ru" and m[1] == "İskele" else CYPRUS_TOWNS[m[1]], text.replace("GaziMağusa", "Gazimağusa"))
+
+
 class Translator:
     """Warnings for readers of other languages. Every text is asked for once; without an answer it stays as it is."""
 
@@ -649,7 +660,7 @@ class Translator:
         with self.lock:
             if key not in self.known and self.clock() - self.failed.get(key, -1e9) >= 3600:
                 try:
-                    found = " ".join(html.unescape(self.fetch(text, source, target)).split())[:400]
+                    found = " ".join(html.unescape(self.fetch(usual_towns(text, target) if source == "tr" else text, source, target)).split())[:400]
                     if not re.search(LETTERS[target], found, re.I) or found == text:
                         raise ValueError(f"the answer is not in {target}")
                     self.known[key] = found
