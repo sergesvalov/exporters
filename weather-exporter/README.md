@@ -18,6 +18,7 @@ Other sources are used only by the [JSON for apps](#json-for-apps), and only for
 | [KKTC Meteoroloji Dairesi](http://kktcmeteor.org/) | Northern Cyprus: station readings, three-day forecast, warnings |
 | [Roshydromet](https://meteoinfo.ru/) | Moscow: warnings |
 | [Department of Labour Inspection](https://www.airquality.dli.mlsi.gov.cy/) | Cyprus: measured air quality |
+| [air.gov.ge](https://air.gov.ge/), National Environmental Agency | Georgia: measured air quality |
 | [SILAM](https://silam.fmi.fi/), Finnish Meteorological Institute | Air quality model for Europe |
 | [MyMemory](https://mymemory.translated.net/) | Machine translation of the warnings |
 
@@ -135,7 +136,8 @@ or `kktc`), and `warning_sources` says which services have fresh data.
 `PLACES` adds other places: a JSON list (or `places` in the config file) of objects with `id`,
 `name`, `latitude`, `longitude` and optional `region`, `metar`, `wmo_city`. For Northern Cyprus
 `timezone` is needed outside the main time zone. For Russia `roshydromet_area` (`Москва`) replaces the Cypriot warnings by those of
-[Roshydromet](https://meteoinfo.ru/). `kktc_station` and `kktc_forecast` name a row in the station and three-day forecast tables of the
+[Roshydromet](https://meteoinfo.ru/). For Georgia `georgia_station` is the station code of [air.gov.ge](https://air.gov.ge/) (`air_station` is then its name for the
+reader), and `warnings: "off"` turns the Cypriot warnings off: `warnings` is `null`, `warning_sources` is empty. `kktc_station` and `kktc_forecast` name a row in the station and three-day forecast tables of the
 [KKTC Meteoroloji Dairesi](http://kktcmeteor.org/). Then
 `/api/weather?place=<id>` answers for that place and every document lists them all in `places`. Other
 places are fetched only when somebody asks, with the same poll intervals; they have no metrics.
@@ -167,6 +169,9 @@ ozone, NO2 and SO2 of the reference station named by `air_station` of the place 
 station values are hourly and not yet validated by the Department of Labour Inspection, which runs the stations. `aqi` is
 the European Air Quality Index with the 2025 bands in both, so they can be compared. It is `null` when the last
 measurement is older than 3 hours. One page is read for all stations, at most every half an hour.
+
+The Georgian portal publishes means: particles of 24 hours, ozone of 8 hours, NO2 and SO2 of the hour. Such a station has
+`daily_mean: true`, no `dust_waves`, and the `time` of its last measurement.
 
 ## Grafana dashboard
 

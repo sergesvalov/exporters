@@ -40,7 +40,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.8.0"
+__version__ = "1.9.0"
 
 
 def load_config(path):
@@ -124,6 +124,7 @@ AIR_QUALITY_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
 METAR_URL = "https://aviationweather.gov/api/data/metar"
 WMO_URL = "https://worldweather.wmo.int/en/json/{}_en.json"
 CYPRUS_AIR_URL = "https://www.airquality.dli.mlsi.gov.cy/"  # Department of Labour Inspection, reference stations
+GEORGIA_AIR_URL = "https://air.gov.ge/api/get_data_1hour/"  # National Environmental Agency, reference stations
 SILAM_URL = "https://thredds.silam.fmi.fi/thredds/ncss/grid/silam_europe_v6_1_1/silam_europe_v6_1_1_best.ncd"
 SILAM_GLOBAL_URL = "https://thredds.silam.fmi.fi/thredds/ncss/grid/silam_glob_v6_1_sfc/silam_glob_v6_1_sfc_best.ncd"
 ROSHYDROMET_URL = "https://meteoinfo.ru/hmc-output/cap/cap-feed/ru/atom.xml"  # in the WMO register of alerting authorities
@@ -596,12 +597,14 @@ def place_info(p):
             "metar": optional(p.get("metar") or "").upper(), "wmo_city": optional(p.get("wmo_city") or ""),
             "kktc_station": str(p.get("kktc_station") or ""), "kktc_forecast": str(p.get("kktc_forecast") or ""),
             "air_station": optional(p.get("air_station") or ""), "sea": as_bool(p.get("sea") or "false"),
-            "timezone": str(p.get("timezone") or TIMEZONE), "roshydromet_area": str(p.get("roshydromet_area") or "")}
+            "timezone": str(p.get("timezone") or TIMEZONE), "roshydromet_area": str(p.get("roshydromet_area") or ""),
+            "georgia_station": str(p.get("georgia_station") or ""), "warnings": as_bool(p.get("warnings", "true"))}
 
 
 HOME = {"id": "", "name": LOCATION_NAME, "region": "", "latitude": LATITUDE, "longitude": LONGITUDE,
         "metar": METAR_STATION, "wmo_city": WMO_CITY_ID, "kktc_station": "", "kktc_forecast": "",
-        "air_station": AIR_STATION, "sea": SEA, "timezone": TIMEZONE, "roshydromet_area": ""}
+        "air_station": AIR_STATION, "sea": SEA, "timezone": TIMEZONE, "roshydromet_area": "",
+        "georgia_station": "", "warnings": True}
 
 
 # --- Northern Cyprus: the KKTC Meteoroloji Dairesi publishes its data as HTML tables -----------
@@ -778,6 +781,42 @@ def read_air_station(page, station):
     raise ValueError(f"no air quality station {station} on the page")
 
 
+# --- Georgia: the government's stations, one request for a station --------------------------------
+GEORGIA_AIR = {"PM2.5": "pm2_5", "PM10": "pm10", "O3": "ozone", "NO2": "nitrogen_dioxide", "SO2": "sulphur_dioxide"}
+GEORGIA_ZONE = timezone(timedelta(hours=4))  # no summer time
+GEORGIA_MEAN_AHEAD = 6 * 3600
+
+
+def georgia_air_url(station, now):
+    at, hour = datetime.fromtimestamp(now, GEORGIA_ZONE), "%Y-%m-%dT%H:00:00"
+    return GEORGIA_AIR_URL + "?" + urllib.parse.urlencode({
+        "from_date_time": (at - timedelta(hours=12)).strftime(hour), "to_date_time": (at + timedelta(hours=8)).strftime(hour),
+        "station_code": station, "municipality_id": "all", "substance": "all", "format": "json"})
+
+
+def read_georgia_air(stations, code, name):
+    """The portal gives means: particles of 24 hours, ozone of 8 hours, NO2 and SO2 of the hour. A mean needs three
+    quarters of its hours, so particles are listed for 6 hours after the last measurement: that is the hour to show."""
+    station = next((s for s in stations if s.get("code") == code), None)
+    rows = {}
+    for e in (station or {}).get("stationequipment_set") or []:
+        key = GEORGIA_AIR.get((e.get("substance") or {}).get("name"))
+        if key:
+            rows[key] = {datetime.fromisoformat(h["date_time"]).replace(tzinfo=GEORGIA_ZONE).timestamp(): max(0.0, v)
+                         for h in e.get("data1hour_set") or [] if (v := number(h.get("value"))) is not None}
+    particles = [*rows.get("pm2_5", {}), *rows.get("pm10", {})]
+    if not particles:
+        raise ValueError(f"no measurements of station {code}")
+    at = max(particles) - GEORGIA_MEAN_AHEAD
+
+    def latest(key):
+        found = [t for t in rows.get(key, {}) if at - AIR_STATION_MAX_AGE < t <= at]
+        return round(rows[key][max(found)], 1) if found else None
+    values = {k: latest(k) for k in EAQI}
+    # daily_mean: the readers say so, and do not look for the hour when dust came or left
+    return {"service": "nea_ge", "id": name, "time": at, "aqi": european_aqi(values), **values, "daily_mean": True, "dust_waves": []}
+
+
 # --- SILAM: the model of the Finnish Meteorological Institute, 0.1 degrees, Europe up to 45 E ------
 SILAM = {"cnc_PM2_5": ("pm2_5", 1e9), "cnc_PM10": ("pm10", 1e9),  # kg/m3 -> micrograms
          # the size bins up to 10 micrometres: cnc_dust has the coarser bin too and exceeds PM10
@@ -940,7 +979,7 @@ STATION_LOG = StationLog()
 def station_reading(station, page=None):
     """The station of a place. The other stations of the page are logged as well: their places may be opened later."""
     page, own = page or CYPRUS_AIR.get(), None
-    for name in dict.fromkeys([station, *(str(p["air_station"]) for p in PLACES if p.get("air_station"))]):
+    for name in dict.fromkeys([station, *(str(p["air_station"]) for p in PLACES if p.get("air_station") and not p.get("georgia_station"))]):
         try:
             reading = STATION_LOG.add(read_air_station(page, name))
         except ValueError:
@@ -1072,7 +1111,10 @@ def sources(place=HOME, warnings=True):
         out["kktc_official"] = (lambda: read_kktc_forecast(KKTC_FORECAST.get(), place["kktc_forecast"]), no_metrics)
     if place["roshydromet_area"]:
         out["roshydromet"] = (RoshydrometArea(place["roshydromet_area"]), no_metrics)
-    if place["air_station"]:
+    if place["georgia_station"]:
+        out["air_station"] = (lambda: read_georgia_air(json.loads(http_get(georgia_air_url(place["georgia_station"], time.time()))),
+                                                       place["georgia_station"], place["air_station"]), no_metrics)
+    elif place["air_station"]:
         out["air_station"] = (lambda: station_reading(place["air_station"]), no_metrics)
     if METEOALARM_COUNTRY and warnings:
         # MeteoAlarm answers 406 to a bare "application/atom+xml" or "application/xml"
@@ -1269,6 +1311,9 @@ class Places:
             doc["warnings"] = None if own is None else [w for w in own if w["expires"] is None or w["expires"] > now]
             if doc["official"]:
                 doc["official"]["service"] = "roshydromet"
+            return json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
+        if not poller.place.get("warnings", True):  # no service of this country publishes them for programs
+            doc["warning_sources"], doc["warnings"] = {}, None
             return json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
         feed = self.main.fresh("warnings")
         known = {"meteoalarm": None if feed is None else read_warnings(feed, self.main.clock())}

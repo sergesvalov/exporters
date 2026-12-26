@@ -534,6 +534,30 @@ class RussiaTest(unittest.TestCase):
                          [w(1, 30), w(10, 12, "drifts"), w(40, 50)])
         self.assertEqual(wx.prolonged([w(1, None), w(5, 9)]), [w(1, None)])
 
+    def test_georgian_station_and_no_foreign_warnings(self):
+        now = datetime(2026, 12, 26, 7, 7, tzinfo=timezone.utc).timestamp()  # 11:07 in Tbilisi
+
+        def rows(name, first, last, value):
+            return {"substance": {"name": name}, "data1hour_set": [
+                {"date_time": f"2026-12-26T{h:02d}:00:00", "value": value + h} for h in range(first, last + 1)]}
+        stations = [{"code": "KZBG", "stationequipment_set": [
+            rows("PM2.5", 0, 17, 20), rows("PM10", 0, 17, 40), rows("NO2", 0, 11, 10), rows("O3", 0, 13, 5), rows("CO", 0, 13, 0)]}]
+        got = wx.read_georgia_air(stations, "KZBG", "Tbilisi - Kazbegi Avenue")
+        self.assertEqual(got["time"], now - 7 * 60, "the last measured hour, not the last listed one")
+        self.assertEqual((got["pm2_5"], got["pm10"], got["nitrogen_dioxide"], got["ozone"], got["sulphur_dioxide"]), (31, 51, 21, 16, None))
+        self.assertTrue(got["daily_mean"] and got["aqi"] and got["id"].startswith("Tbilisi"))
+        self.assertIsNone(wx.json_part("air_station", got, now + 4 * 3600)["air_station"], "a silent station is not shown")
+        for bad in ([], [{"code": "KZBG", "stationequipment_set": [rows("PM10", 1, 0, 0)]}]):
+            with self.assertRaises(ValueError):
+                wx.read_georgia_air(bad, "KZBG", "x")
+        url = wx.georgia_air_url("KZBG", now)
+        self.assertIn("from_date_time=2026-12-25T23%3A00%3A00&to_date_time=2026-12-26T19%3A00%3A00&station_code=KZBG", url)
+        place = wx.place_info({"id": "ge-tbilisi", "latitude": 41.7225, "longitude": 44.7925, "timezone": "Asia/Tbilisi",
+                               "georgia_station": "KZBG", "air_station": "Tbilisi - Kazbegi Avenue", "warnings": "off"})
+        self.assertFalse(place["warnings"])
+        self.assertTrue(wx.place_info({"id": "x", "latitude": 1, "longitude": 1})["warnings"])
+        self.assertTrue({"air_station", "air_silam", "air_global"} <= wx.sources(place, warnings=False).keys())
+
     def test_place_outside_the_european_grids(self):
         raw = {"id": "ru-tomsk", "latitude": 56.484, "longitude": 84.948, "timezone": "Asia/Tomsk"}
         place = wx.place_info(raw)
