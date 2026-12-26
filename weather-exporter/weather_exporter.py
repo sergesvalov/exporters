@@ -32,6 +32,7 @@ import json
 import math
 import os
 import re
+import sys
 import threading
 import time
 import urllib.parse
@@ -41,7 +42,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.12.0"
+__version__ = "1.14.0"
 
 
 def load_config(path):
@@ -100,19 +101,19 @@ REQUEST_TIMEOUT = float(setting("REQUEST_TIMEOUT", "request_timeout", 20))
 INTERVALS = {  # seconds between polls of each source (minimum 60)
     "forecast": int(setting("FORECAST_SECONDS", "forecast_seconds", 900)),
     "air_quality": int(setting("AIR_QUALITY_SECONDS", "air_quality_seconds", 3600)),
-    "metar": int(setting("METAR_SECONDS", "metar_seconds", 600)),
+    "metar": int(setting("METAR_SECONDS", "metar_seconds", 1200)),
     "official": int(setting("OFFICIAL_SECONDS", "official_seconds", 3600)),
     "warnings": int(setting("WARNINGS_SECONDS", "warnings_seconds", 900)),
     "kktc_station": 1800,  # hourly observations
     "air_station": 1800,  # hourly measurements
-    "air_global": 3600,
-    "air_silam": 10800,  # computed once a day, a slow server
+    "air_global": 10800,  # the second opinion, a coarse grid
+    "air_silam": 21600,  # computed once a day, a slow server
     "roshydromet": 1800,
     "ims": 900,
     "kktc_official": 3600,
     "kktc_warnings": 1800,
     "marine": 3600,
-    "stations_metar": 600,
+    "stations_metar": 1200,  # reported once or twice an hour
     "stations_synop": 3600,  # reported every three hours
 }
 API_CACHE_SECONDS = 30  # /api/weather is rebuilt at most this often, however many clients ask
@@ -123,7 +124,23 @@ PLACES = json.loads(PLACES) if isinstance(PLACES, str) else PLACES
 STATIONS = setting("STATIONS", "stations", [])  # instruments around the places: the reader picks the nearest, see README.md
 STATIONS = json.loads(STATIONS) if isinstance(STATIONS, str) else STATIONS
 STATION_RADIUS = 80  # km from a place
-RETRY_SECONDS = 300  # after a failure, try again this soon (or at the normal interval, if sooner)
+RETRY_SECONDS = 300  # after a failure, try again this soon; twice as long after each next one, up to the normal interval
+IDLE_SECONDS = int(setting("IDLE_SECONDS", "idle_seconds", 0))  # poll interval of a place without users; 0: every place counts as used
+ACTIVE_SECONDS = 3 * 3600  # a place stays in use this long after a request with `for`
+CHECK_SECONDS = 6 * 3600  # the models are asked this often when it is not a person who asks
+MODELS = ("forecast", "air_quality", "air_global", "air_silam", "marine")  # computed a few times a day
+PLACE_FORECAST_SECONDS = 1800  # the forecast of the places without metrics
+MINUTE, HOUR, DAY = 60, 3600, 86400
+LIMITS = {  # what a service allows an address, (seconds, amount); a request for more than 10 variables is several for Open-Meteo
+    "open-meteo.com": ((MINUTE, 600), (HOUR, 5000), (DAY, 10000)),
+    "aviationweather.gov": ((MINUTE, 100), (DAY, 5000)),  # no daily limit is stated
+    "api.mymemory.translated.net": ((DAY, 5000),),  # characters
+    "thredds.silam.fmi.fi": ((5 * MINUTE, 600), (DAY, 1000)),
+}
+OWN_LIMIT = ((MINUTE, 60), (DAY, 1000))  # our own ceiling where the service states none
+QUOTA_STOP = 0.75  # nobody is served past this share of a limit
+QUOTA_IDLE = 0.4  # and the places without users past this one
+PAUSE_SECONDS = 120  # after "429 too many requests" the whole host is left alone this long, or as long as it says
 
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 MARINE_URL = "https://marine-api.open-meteo.com/v1/marine"
@@ -132,6 +149,7 @@ METAR_URL = "https://aviationweather.gov/api/data/metar"
 SYNOP_URL = "https://www.ogimet.com/cgi-bin/getsynop"  # keyless; asks not to be polled often
 WMO_URL = "https://worldweather.wmo.int/en/json/{}_en.json"
 CYPRUS_AIR_URL = "https://www.airquality.dli.mlsi.gov.cy/"  # Department of Labour Inspection, reference stations
+ARMENIA_AIR_URL = "https://airquality.am/en/air-quality-app/v1/region/{}.json"  # sensors of the city and of volunteers, hourly means
 GEORGIA_AIR_URL = "https://air.gov.ge/api/get_data_1hour/"  # National Environmental Agency, reference stations
 SILAM_URL = "https://thredds.silam.fmi.fi/thredds/ncss/grid/silam_europe_v6_1_1/silam_europe_v6_1_1_best.ncd"
 SILAM_GLOBAL_URL = "https://thredds.silam.fmi.fi/thredds/ncss/grid/silam_glob_v6_1_sfc/silam_glob_v6_1_sfc_best.ncd"
@@ -647,6 +665,9 @@ def kilometres(a, b):
     return math.hypot(a["latitude"] - b["latitude"], east) * 111.2
 
 
+OFFICIAL_MAX_AGE = 48 * 3600
+
+
 def json_official(data, now):
     v = Values()
     build_official(v, data, now)
@@ -660,6 +681,8 @@ def json_official(data, now):
             day.update(date=labels["date"], weather=labels["weather"])
         else:
             day["temperature_max" if "_max_" in name else "temperature_min"] = value
+    if issued is not None and now - issued > OFFICIAL_MAX_AGE:  # the service stopped updating: a forecast days old is worse than none
+        return {"official": None}
     return {"official": {"service": "wmo", "issued": issued, "days": list(days.values())}}
 
 
@@ -671,14 +694,14 @@ def place_info(p):
             "kktc_station": str(p.get("kktc_station") or ""), "kktc_forecast": str(p.get("kktc_forecast") or ""),
             "air_station": optional(p.get("air_station") or ""), "sea": as_bool(p.get("sea") or "false"),
             "timezone": str(p.get("timezone") or TIMEZONE), "roshydromet_area": str(p.get("roshydromet_area") or ""),
-            "georgia_station": str(p.get("georgia_station") or ""), "ims_city": str(p.get("ims_city") or ""),
+            "georgia_station": str(p.get("georgia_station") or ""), "armenia_city": str(p.get("armenia_city") or ""), "ims_city": str(p.get("ims_city") or ""),
             "ims_areas": [str(a).lower() for a in p.get("ims_areas") or []], "warnings": as_bool(p.get("warnings", "true"))}
 
 
 HOME = {"id": "", "name": LOCATION_NAME, "region": "", "latitude": LATITUDE, "longitude": LONGITUDE,
         "metar": METAR_STATION, "wmo_city": WMO_CITY_ID, "kktc_station": "", "kktc_forecast": "",
         "air_station": AIR_STATION, "sea": SEA, "timezone": TIMEZONE, "roshydromet_area": "",
-        "georgia_station": "", "ims_city": "", "ims_areas": [], "warnings": True}
+        "georgia_station": "", "armenia_city": "", "ims_city": "", "ims_areas": [], "warnings": True}
 
 
 # --- Northern Cyprus: the KKTC Meteoroloji Dairesi publishes its data as HTML tables -----------
@@ -891,6 +914,20 @@ def read_georgia_air(stations, code, name):
     return {"service": "nea_ge", "id": name, "time": at, "aqi": european_aqi(values), **values, "daily_mean": True, "dust_waves": []}
 
 
+# --- Armenia: airquality.am, the mean of the sensors of a city --------------------------------------
+ARMENIA_SENSORS = 10  # fewer do not describe a city
+
+
+def read_armenia_air(region, name):
+    """Particles only: cheap optical sensors, corrected by the site. They do not tell smoke from dust, hence `network`:
+    the readers do not take high PM10 for a dust storm."""
+    values = {"pm2_5": number(region.get("pm2.5")), "pm10": number(region.get("pm10"))}
+    if (number(region.get("station_count")) or 0) < ARMENIA_SENSORS or not region.get("measurement_time") or None in values.values():
+        raise ValueError(f"too few sensors in {region.get('slug')}")
+    return {"service": "airquality_am", "id": name, "time": datetime.fromisoformat(region["measurement_time"]).timestamp(), "aqi": european_aqi(values),
+            **{k: values.get(k) for k in EAQI}, "network": True, "dust_waves": []}
+
+
 # --- SILAM: the model of the Finnish Meteorological Institute, 0.1 degrees, Europe up to 45 E ------
 SILAM = {"cnc_PM2_5": ("pm2_5", 1e9), "cnc_PM10": ("pm10", 1e9),  # kg/m3 -> micrograms
          # the size bins up to 10 micrometres: cnc_dust has the coarser bin too and exceeds PM10
@@ -1081,7 +1118,11 @@ class SharedPage:
     def get(self):
         with self.lock:
             if self.at is None or time.monotonic() - self.at >= self.seconds:
-                self.text = http_get(self.url, "text/html, " + FEED_ACCEPT, encoding=self.encoding)
+                try:
+                    self.text = http_get(self.url, "text/html, " + FEED_ACCEPT, encoding=self.encoding)
+                except urllib.error.HTTPError as e:
+                    if e.code != 304 or not self.text:  # "not modified": the page we have is the answer
+                        raise
                 self.at = time.monotonic()
             return self.text
 
@@ -1117,7 +1158,7 @@ STATION_LOG = StationLog()
 def station_reading(station, page=None):
     """The station of a place. The other stations of the page are logged as well: their places may be opened later."""
     page, own = page or CYPRUS_AIR.get(), None
-    for name in dict.fromkeys([station, *(str(p["air_station"]) for p in PLACES if p.get("air_station") and not p.get("georgia_station"))]):
+    for name in dict.fromkeys([station, *(str(p["air_station"]) for p in PLACES if p.get("air_station") and not p.get("georgia_station") and not p.get("armenia_city"))]):
         try:
             reading = STATION_LOG.add(read_air_station(page, name))
         except ValueError:
@@ -1156,7 +1197,81 @@ def json_part(name, data, now, offset=0):
 
 
 # --- Sources ----------------------------------------------------------------------------------
+def cost(host, url):
+    """What the service counts for a request: Open-Meteo 1.5 calls for 15 variables, MyMemory characters, the others one."""
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+    if host == "api.mymemory.translated.net":
+        return len("".join(query.get("q", [])))
+    if host == "open-meteo.com":
+        return max(1.0, sum(len(v.split(",")) for k in ("current", "minutely_15", "hourly", "daily") for v in query.get(k, [])) / 10)
+    return 1
+
+
+class Hosts:
+    """Requests sent to every service: how much of its limits is used, and who asked to wait (429). Kept in memory."""
+
+    def __init__(self, clock=time.time):
+        self.clock, self.lock, self.sent, self.until = clock, threading.Lock(), {}, {}
+        self.windows = {}  # (host, seconds) -> [number of the window, used in it, used in the one before]
+        self.reader = threading.local()  # .idle: this thread asks for a place without users
+
+    @staticmethod
+    def name(host):
+        return "open-meteo.com" if host.endswith(".open-meteo.com") else host  # its services share the limit
+
+    def used(self, host, more=0):
+        """The largest used share of the limits of the service, over a sliding window."""
+        worst = 0.0
+        for seconds, amount in LIMITS.get(host, OWN_LIMIT):
+            number_now, part = divmod(self.clock(), seconds)
+            w = self.windows.get((host, seconds), [number_now, 0, 0])
+            if w[0] != number_now:
+                w = [number_now, 0, w[1] if w[0] == number_now - 1 else 0]
+            worst = max(worst, (w[1] + more + w[2] * (1 - part / seconds)) / amount)
+            self.windows[host, seconds] = w
+        return worst
+
+    def ask(self, address, url=""):
+        host = self.name(address)
+        with self.lock:
+            if self.clock() < self.until.get(host, 0):
+                raise OSError(f"{host} asked to wait, not asked")
+            idle, price = getattr(self.reader, "idle", False), cost(host, url)
+            if self.used(host, price) > (QUOTA_IDLE if idle else QUOTA_STOP):
+                raise OSError(f"the limit of {host} is kept for {'the places in use' if idle else 'safety'}, not asked")
+            for seconds, _ in LIMITS.get(host, OWN_LIMIT):
+                self.windows[host, seconds][1] += price
+            self.sent[host] = self.sent.get(host, 0) + 1
+
+    def wait(self, host, retry_after):
+        seconds = int(retry_after) if str(retry_after or "").isdigit() else PAUSE_SECONDS
+        with self.lock:
+            self.until[self.name(host)] = self.clock() + min(max(seconds, PAUSE_SECONDS), 86400)
+
+    def metrics(self):
+        m = Metrics()
+        with self.lock:
+            for host, n in sorted(self.sent.items()):
+                m.add("weather_requests_total", n, {"host": host}, "Requests sent to the source since start.", "counter")
+                m.add("weather_quota_used_ratio", round(self.used(host), 3), {"host": host}, f"Used share of the limit of the service; requests stop at {QUOTA_STOP}.")
+        return m.render()
+
+
+HOSTS = Hosts()
+
+
 def http_get(url, accept="application/json", timeout=None, encoding="utf-8"):
+    host = urllib.parse.urlsplit(url).netloc
+    HOSTS.ask(host, url)
+    try:
+        return http_read(url, accept, timeout, encoding)
+    except urllib.error.HTTPError as e:
+        if e.code == 429:
+            HOSTS.wait(host, e.headers.get("Retry-After") if e.headers else None)
+        raise
+
+
+def http_read(url, accept, timeout, encoding):
     req = urllib.request.Request(url, headers={"User-Agent": f"weather-exporter/{__version__} (+https://github.com/sergesvalov/exporters)",
                                                "Accept": accept, "Accept-Encoding": "gzip"})
     with urllib.request.urlopen(req, timeout=timeout or REQUEST_TIMEOUT) as resp:
@@ -1257,6 +1372,9 @@ def sources(place=HOME, warnings=True):
     if place["georgia_station"]:
         out["air_station"] = (lambda: read_georgia_air(json.loads(http_get(georgia_air_url(place["georgia_station"], time.time()))),
                                                        place["georgia_station"], place["air_station"]), no_metrics)
+    elif place["armenia_city"]:
+        out["air_station"] = (lambda: read_armenia_air(json.loads(http_get(ARMENIA_AIR_URL.format(urllib.parse.quote(place["armenia_city"])))),
+                                                       place["air_station"]), no_metrics)
     elif place["air_station"]:
         out["air_station"] = (lambda: station_reading(place["air_station"]), no_metrics)
     if METEOALARM_COUNTRY and warnings:
@@ -1274,21 +1392,47 @@ class Source:
         self.data = None  # the last good answer, for /api/weather
         self.ok, self.success_at, self.next_at, self.errors, self.duration = False, None, 0.0, 0, 0.0
         self.asked_at = None  # the first poll
+        self.active_at = None  # somebody uses it
+        self.failures, self.failing_since = 0, None  # in a row
 
-    def fresh(self, now):
-        return self.success_at is not None and now - self.success_at < 3 * self.interval
+    def fresh(self, now, pace=0):
+        """Three intervals; when it is asked less often (`pace`), as much longer."""
+        return self.success_at is not None and now - self.success_at < max(self.interval, pace) + 2 * self.interval
 
 
 class Poller:
-    def __init__(self, source_map=None, clock=time.time, place=HOME):
+    def __init__(self, source_map=None, clock=time.time, place=HOME, idle=None):
         self.place = place
+        self.idle = IDLE_SECONDS if idle is None else idle
         source_map = sources() if source_map is None else source_map
         self.sources = [Source(n, f, b, INTERVALS.get(n, 900)) for n, (f, b) in source_map.items()]
         self.clock = clock
         self.lock = threading.Lock()
         self.temperatures = {}  # model time -> temperature, the last hour
-        self.api_cache, self.api_lock = (0.0, None), threading.Lock()
+        self.api_cache, self.api_lock = {}, threading.Lock()
         self.refresh_lock = threading.Lock()
+
+    def touch(self, only=None):
+        """The place (or one source of it) is in use: poll it at the normal pace for ACTIVE_SECONDS."""
+        for s in self.sources:
+            if only is None or s.name == only:
+                s.active_at = self.clock()
+
+    def active(self, src):
+        return not self.idle or (src.active_at is not None and self.clock() - src.active_at < ACTIVE_SECONDS)
+
+    def in_use(self):
+        return any(self.active(s) for s in self.sources if s.name != "warnings")  # these serve the other places as well
+
+    def pace(self, src, user):
+        """Seconds between two polls of the source for this reader."""
+        if not self.active(src):
+            return max(self.idle, src.interval)
+        return max(src.interval, CHECK_SECONDS) if self.idle and not user and src.name in MODELS else src.interval
+
+    def due(self, src, user):
+        now = self.clock()
+        return now >= src.next_at and (src.success_at is None or now - src.success_at >= self.pace(src, user))
 
     def poll(self, src):
         now = self.clock()
@@ -1296,6 +1440,7 @@ class Poller:
         src.asked_at = now if src.asked_at is None else src.asked_at
         try:
             m = Metrics({"location": LOCATION_NAME})
+            HOSTS.reader.idle = not self.active(src)
             data = src.fetch()
             src.build(m, data)
             with self.lock:
@@ -1303,10 +1448,14 @@ class Poller:
                 if src.name == "forecast":
                     self.remember_temperature(data)
                 src.ok, src.success_at, src.next_at = True, now, now + src.interval
+                src.failures, src.failing_since = 0, None
         except Exception as e:  # network, HTTP or format errors: keep the last good data for a while
             with self.lock:
-                src.ok, src.next_at = False, now + min(src.interval, RETRY_SECONDS)
-                src.errors += 1
+                # a refusal ("too many requests") is respected longer than a broken connection
+                longest = max(src.interval, 3600) if getattr(e, "code", None) == 429 else src.interval
+                src.ok, src.next_at = False, now + min(longest, RETRY_SECONDS * 2 ** min(src.failures, 10))
+                src.errors, src.failures = src.errors + 1, src.failures + 1
+                src.failing_since = now if src.failing_since is None else src.failing_since
             log(f"{src.name} failed: {type(e).__name__}: {e}")
         finally:
             src.duration = time.monotonic() - started
@@ -1320,20 +1469,20 @@ class Poller:
 
     def poll_due(self):
         for src in self.sources:
-            if self.clock() >= src.next_at:
+            if self.due(src, True):
                 self.poll(src)
 
-    def refresh(self, wait=6.0):
+    def refresh(self, wait=6.0, user=True, only=None):
         # Simultaneous readers of a new place wait for the first one instead of finding it empty
         with self.refresh_lock:
-            self.refresh_due(wait)
+            self.refresh_due(wait, user, only)
 
-    def refresh_due(self, wait):
+    def refresh_due(self, wait, user, only):
         """On-demand poll: due sources in parallel. The forecast is waited for; the others get `wait`
         seconds, a slower answer is there for the next request."""
         started, threads = time.monotonic(), []
         with self.lock:
-            due = [s for s in self.sources if self.clock() >= s.next_at]
+            due = [s for s in self.sources if self.due(s, user) and only in (None, s.name)]
             for s in due:
                 s.next_at = self.clock() + RETRY_SECONDS  # nobody else starts it meanwhile
         for s in due:
@@ -1345,35 +1494,37 @@ class Poller:
 
     def run(self):
         while True:
-            self.poll_due()
+            self.refresh()
             time.sleep(5)
 
     def healthy(self):
         now = self.clock()
-        return any(s.name == "forecast" and s.fresh(now) for s in self.sources)
+        return any(s.name == "forecast" and s.fresh(now, self.pace(s, True)) for s in self.sources)
 
-    def api(self):
+    def api(self, user=True):
         """The JSON document of /api/weather, or None while there is no fresh forecast."""
         with self.api_lock:
             now = self.clock()
-            built_at, body = self.api_cache
+            built_at, body = self.api_cache.get(user, (0.0, None))
             if body is None or not 0 <= now - built_at < API_CACHE_SECONDS:
-                body = self.build_api(now)
-                self.api_cache = (now, body)
+                body = self.build_api(now, user)
+                self.api_cache[user] = (now, body)
             return body
 
-    def fresh(self, name):
+    def fresh(self, name, user=True):
         """Data of one source, or None when it is off or out of date."""
         now = self.clock()
         with self.lock:
-            return next((s.data for s in self.sources if s.name == name and s.fresh(now)), None)
+            return next((s.data for s in self.sources if s.name == name and s.fresh(now, self.pace(s, user))), None)
 
-    def build_api(self, now):
+    def build_api(self, now, user=True):
         with self.lock:
-            snapshot = [(s.name, s.data if s.fresh(now) else None, s.ok or not s.errors, s.success_at) for s in self.sources]  # not asked yet is not broken
+            snapshot = [(s.name, s.data if s.fresh(now, self.pace(s, user)) else None, s.ok or not s.errors, s.success_at) for s in self.sources]  # not asked yet is not broken
             temperatures = dict(self.temperatures)
+            # A forecast kept longer than usual (nobody uses the place) is dated by itself: the reader says how old it is
+            dated = next((s.success_at for s in self.sources if s.name == "forecast" and s.success_at and not s.fresh(now)), now)
         # a source without fresh data stays null: "no data" must not look like "no warnings"
-        out = {"api": 1, "generated_at": round(now),
+        out = {"api": 1, "generated_at": round(dated),
                "location": {**{k: self.place[k] for k in ("id", "name", "latitude", "longitude")}, "timezone": self.place["timezone"]},
                "utc_offset_seconds": next((d.get("utc_offset_seconds") or 0 for name, d, _, _ in snapshot if name == "forecast" and d), 0),
                "current": None, "hourly": [], "daily": [], "station": None, "air": None, "air_global": None, "air_silam": None, "air_station": None, "official": None, "warnings": None,
@@ -1400,6 +1551,8 @@ class Poller:
         with self.lock:
             status.add("weather_up", 1 if self.healthy() else 0, None,
                        "1 while the forecast (Open-Meteo) was read successfully within three intervals.")
+            status.add("weather_place_active", 1 if self.in_use() else 0, None,
+                       "0 while nobody uses the main place: it is polled once in IDLE_SECONDS and its values are absent in between.")
             for s in self.sources:
                 lab = {"source": s.name}
                 status.add("weather_source_up", 1 if s.ok else 0, lab, "1 if the last poll of the source succeeded.")
@@ -1427,7 +1580,7 @@ class Places:
     def __init__(self, main, configured=None, make=None, make_north=None, fetch_past=fetch_history, stations=None):
         self.main, self.pollers = main, {}
         self.fetch_past, self.past = fetch_past, {}
-        make = make or (lambda place: Poller(sources(place, warnings=False), main.clock, place))
+        make = make or self.make
         make_north = make_north or (lambda clock: Poller(
             {"kktc_warnings": (lambda: translated(read_kktc_warnings(KKTC_STATIONS.get()), "tr"), no_metrics)}, clock))
         for raw in PLACES if configured is None else configured:
@@ -1441,41 +1594,62 @@ class Places:
         # Northern warnings are about the whole island too: every place gets them, the reader picks the services
         self.north = make_north(main.clock) if any(p.place.get("kktc_station") for p in self.pollers.values()) else None
         self.stations = STATIONS if stations is None else stations
-        self.instruments = Poller(station_sources(self.stations, main.clock), main.clock) if self.stations else None
+        # By country: nobody asks for the stations of a country without users
+        self.instruments = {c: Poller(station_sources([s for s in self.stations if s.get("country", "") == c], main.clock), main.clock, idle=main.idle)
+                            for c in dict.fromkeys(s.get("country", "") for s in self.stations)}
         self.listing = [{**{k: p.place[k] for k in ("id", "name", "region", "timezone", "air_station", "sea")},
                          "air_models": ["europe", "silam", "global"] if in_europe(p.place) else ["silam", "global"]}
                         for p in self.pollers.values()]
         self.past_locks = {id(p): threading.Lock() for p in [main, *self.pollers.values()]}
 
+    def make(self, place):
+        poller = Poller(sources(place, warnings=False), self.main.clock, place)
+        for s in poller.sources:
+            if s.name == "forecast":
+                s.interval = max(s.interval, PLACE_FORECAST_SECONDS)
+        return poller
+
     def silence(self):
-        """How long every source of every place has been silent; the places nobody has asked for yet are not here."""
+        """How long every source of every place has been failing; the places nobody uses are not here."""
         now, m = self.main.clock(), Metrics()
-        shared = [("", "", self.north), ("", "", self.instruments)]
+        shared = [("", "", self.north), *(("", c, x) for c, x in self.instruments.items())]
         for place, country, poller in [(p, country_of(p), x) for p, x in self.pollers.items()] + [x for x in shared if x[2]]:
             with poller.lock:
                 for s in poller.sources:
-                    if s.asked_at is not None:
-                        since = s.asked_at if s.success_at is None else s.success_at
-                        m.add("weather_place_source_silent_seconds", max(0, round(now - since)), {"country": country or "cy", "place": place, "source": s.name},
-                              "Seconds since the source last answered for the place, or since the first try.")
+                    if s.asked_at is not None and poller.active(s):
+                        m.add("weather_place_source_silent_seconds", 0 if s.failing_since is None else max(0, round(now - s.failing_since)), {"country": country or "cy", "place": place, "source": s.name},
+                              "Seconds since the source began to fail for the place; 0 while it answers.")
         return m.render()
 
     def known(self, place_id):
         return not place_id or place_id in self.pollers
 
-    def document(self, place_id=""):
-        poller = self.pollers.get(place_id, self.main)
-        if poller is not self.main:
-            poller.refresh()
-        body = poller.api()
+    def document(self, place_id="", reader=""):
+        """reader: "user" - a person, the place is in use and gets fresh data; "check" - the place is in use, the models may
+        be hours old; "" - whoever looks at what there is. The difference exists only with IDLE_SECONDS."""
+        poller, user = self.pollers.get(place_id, self.main), reader == "user" or not self.main.idle
+        cyprus = not any(poller.place.get(k) for k in ("roshydromet_area", "ims_areas")) and poller.place.get("warnings", True)
+        own = self.instruments.get(country_of(poller.place["id"]))
+        if reader:
+            poller.touch()
+            for shared in (own, self.north if cyprus else None):
+                if shared:
+                    shared.touch()
+            if cyprus:
+                self.main.touch("warnings")
+        if poller is not self.main or self.main.idle:
+            poller.refresh(user=user)
+        if cyprus and self.main.idle and poller is not self.main:
+            self.main.refresh(3, user, "warnings")
+        body = poller.api(user)
         if body is None or not self.listing:
             return body
         doc = json.loads(body)
         doc["places"] = self.listing
-        doc["stations"] = self.around(poller.place)
+        doc["stations"] = self.around(poller.place, own, user)
         service = "roshydromet" if poller.place.get("roshydromet_area") else "ims" if poller.place.get("ims_areas") else ""
         if service:  # the Cypriot services do not concern it
-            own, now = poller.fresh(service), self.main.clock()
+            own, now = poller.fresh(service, user), self.main.clock()
             doc["warning_sources"] = {service: own is not None}
             doc["warnings"] = None if own is None else [w for w in own if w["expires"] is None or w["expires"] > now]
             if doc["official"]:
@@ -1483,26 +1657,28 @@ class Places:
             return json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
         if not poller.place.get("warnings", True):  # no service of this country publishes them for programs
             doc["warning_sources"], doc["warnings"] = {}, None
+            if doc["official"] and country_of(poller.place["id"]) == "am":
+                doc["official"]["service"] = "armenia"
             return json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
-        feed = self.main.fresh("warnings")
+        feed = self.main.fresh("warnings", user)
         known = {"meteoalarm": None if feed is None else read_warnings(feed, self.main.clock())}
         if self.north:
-            self.north.refresh(wait=3)
-            known["kktc"] = self.north.fresh("kktc_warnings")
+            self.north.refresh(3, user)
+            known["kktc"] = self.north.fresh("kktc_warnings", user)
         doc["warning_sources"] = {service: found is not None for service, found in known.items()}
         found = [w for w in known.values() if w is not None]
         doc["warnings"] = sum(found, []) if found else None
         return json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
 
-    def around(self, place):
-        """The latest temperature of every station; `near` marks those within reach of the place, in its own country."""
-        if not self.instruments:
+    def around(self, place, instruments, user):
+        """The latest temperature of every station of the country; `near` marks those within reach of the place."""
+        if not instruments:
             return []
-        self.instruments.refresh(wait=3)
-        found = {**(self.instruments.fresh("stations_metar") or {}), **(self.instruments.fresh("stations_synop") or {})}
+        instruments.refresh(3, user)
+        found = {**(instruments.fresh("stations_metar", user) or {}), **(instruments.fresh("stations_synop", user) or {})}
         return [{**{k: found[s["id"]][k] for k in ("service", "id", "time", "temperature")}, **{k: s[k] for k in ("name", "latitude", "longitude")},
-                 "near": s.get("country", "") == country_of(place["id"]) and kilometres(place, s) < STATION_RADIUS}
-                for s in self.stations if s["id"] in found]
+                 "near": kilometres(place, s) < STATION_RADIUS}
+                for s in self.stations if s["id"] in found and s.get("country", "") == country_of(place["id"])]
 
     def history(self, place_id=""):
         """The last days of a place by the hour, or None when the source does not answer."""
@@ -1528,7 +1704,7 @@ def make_handler(poller, places=None):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path.startswith("/metrics"):
-                self._send(200, poller.metrics()[0] + places.silence(), "text/plain; version=0.0.4; charset=utf-8")
+                self._send(200, poller.metrics()[0] + places.silence() + HOSTS.metrics(), "text/plain; version=0.0.4; charset=utf-8")
             elif self.path.split("?")[0] in ("/api/weather", "/api/history"):
                 query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
                 place_id = (query.get("place") or [""])[0]
@@ -1536,7 +1712,7 @@ def make_handler(poller, places=None):
                     self._send(404, '{"error":"unknown place"}', "application/json; charset=utf-8")
                     return
                 past = self.path.startswith("/api/history")
-                body = places.history(place_id) if past else places.document(place_id)
+                body = places.history(place_id) if past else places.document(place_id, (query.get("for") or [""])[0])
                 self._send(503 if body is None else 200, body or '{"error":"no %s"}' % ("history" if past else "fresh forecast"),
                            "application/json; charset=utf-8")
             elif self.path.startswith("/health"):
@@ -1559,13 +1735,21 @@ def make_handler(poller, places=None):
     return Handler
 
 
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):  # the reader hung up, as health checks do
+            super().handle_error(request, client_address)
+
+
 def main():
     poller = Poller()
     log(f"weather exporter {__version__}: {LOCATION_NAME} ({LATITUDE}, {LONGITUDE}), sources "
         + ", ".join(f"{s.name} every {s.interval}s" for s in poller.sources)
         + f", listening on {LISTEN_ADDRESS}:{PORT}")
     threading.Thread(target=poller.run, daemon=True).start()
-    ThreadingHTTPServer((LISTEN_ADDRESS, PORT), make_handler(poller, Places(poller))).serve_forever()
+    Server((LISTEN_ADDRESS, PORT), make_handler(poller, Places(poller))).serve_forever()
 
 
 if __name__ == "__main__":

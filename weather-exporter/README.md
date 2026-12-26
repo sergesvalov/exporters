@@ -19,6 +19,7 @@ Other sources are used only by the [JSON for apps](#json-for-apps), and only for
 | [Roshydromet](https://meteoinfo.ru/) | Moscow: warnings |
 | [Department of Labour Inspection](https://www.airquality.dli.mlsi.gov.cy/) | Cyprus: measured air quality |
 | [air.gov.ge](https://air.gov.ge/), National Environmental Agency | Georgia: measured air quality |
+| [airquality.am](https://airquality.am/en/open-data/api) | Armenia: measured particles, the mean of the sensors of a city |
 | [SILAM](https://silam.fmi.fi/), Finnish Meteorological Institute | Air quality model for Europe |
 | [MyMemory](https://mymemory.translated.net/) | Machine translation of the warnings |
 
@@ -64,17 +65,48 @@ All settings are environment variables. They can also come from a JSON file name
 | `WMO_CITY_ID` | `1442` | City of the official forecast: the number in its page address on worldweather.wmo.int; `off` = none. |
 | `METEOALARM_COUNTRY` | `cyprus` | Country feed of MeteoAlarm (`feeds.meteoalarm.org/feeds/meteoalarm-legacy-atom-<country>`); `off` = none. |
 | `METEOALARM_AREAS` | empty (all) | Areas of that country to keep, comma-separated, as in the feed's `cap:areaDesc`. |
-| `FORECAST_SECONDS`, `AIR_QUALITY_SECONDS`, `METAR_SECONDS`, `OFFICIAL_SECONDS`, `WARNINGS_SECONDS` | `900`, `3600`, `600`, `3600`, `900` | Poll interval of each source, seconds (minimum 60). |
+| `FORECAST_SECONDS`, `AIR_QUALITY_SECONDS`, `METAR_SECONDS`, `OFFICIAL_SECONDS`, `WARNINGS_SECONDS` | `900`, `3600`, `1200`, `3600`, `900` | Poll interval of each source, seconds (minimum 60). |
+| `IDLE_SECONDS` | `0` | Poll interval of the places nobody uses, see [Load on the sources](#load-on-the-sources); `0` = every place is polled at the normal pace. |
 | `SEA` | `false` | The place is on the coast: adds `sea` to `/api/weather` (Open-Meteo Marine). In `PLACES` it is `sea: true`. |
 | `STATIONS` | empty | Weather stations for `/api/weather`, see [JSON for apps](#json-for-apps). |
 | `PLACES` | empty | Other places for `/api/weather`, see [JSON for apps](#json-for-apps). |
 | `REQUEST_TIMEOUT` | `20` | Request timeout, seconds. |
 
-Each source keeps its last good data; a source that fails is retried after 5 minutes and its data
+Each source keeps its last good data; a source that fails is retried after 5 minutes, then twice as rarely each time up to its interval, and its data
 is dropped from `/metrics` after three of its intervals without success. `/health` returns 200
 while the forecast source is fresh; the others have their own `weather_source_up`. With the
-defaults the exporter makes about 170 requests a day, well within Open-Meteo's free
-non-commercial limit (10 000 a day).
+defaults and one place the exporter makes about 250 requests a day.
+
+## Load on the sources
+
+What the services ask for (read on 2026-12-26):
+
+| Source | Rule | Here |
+|---|---|---|
+| [Open-Meteo](https://open-meteo.com/en/terms) | Free for non-commercial use: under 10 000 calls a day, 5 000 an hour, 600 a minute for an address; misuse is blocked without notice. A request for more than 10 variables is [several calls](https://open-meteo.com/en/pricing): the forecast is 3.6, the air 2.3. | What a request costs is counted, not the requests. |
+| [aviationweather.gov](https://aviationweather.gov/data/api/) | At most 100 requests a minute, an own User-Agent; most reports come once an hour. | One request for the stations of a country, every 20 minutes. |
+| [ogimet.com](https://www.ogimet.com/getsynop_help.phtml.en) | "Please, don't abuse"; its `robots.txt` closes the site to crawlers, the documented `getsynop` is offered for programs. | One request for a block of station numbers, once an hour, only for the countries in use. |
+| [Cyprus air quality](https://www.airquality.dli.mlsi.gov.cy/robots.txt) | `Crawl-delay: 10`. | One page for all stations, every 30 minutes. |
+| [FMI](https://en.ilmatieteenlaitos.fi/open-data-manual-fmi-wfs-services) (SILAM) | 20 000 downloads a day for its open data service; the THREDDS server states no limit. | Every 6 hours. |
+| [MyMemory](https://mymemory.translated.net/doc/usagelimits.php) | 5 000 characters a day. | Every text is translated once. |
+| MeteoAlarm, WMO, IMS, meteoinfo.ru, kktcmeteor.org | No limit found on the pages read; our own ceiling is 60 requests a minute and 1 000 a day. | One feed or page for all places of a source, every 15 to 60 minutes. |
+
+A quarter of every limit is kept in reserve: past 75 % nothing is asked until the window moves on, past 40 % only the places
+in use are served. The readers keep the last data, then see that the source is silent. `weather_quota_used_ratio{host}` is the used share,
+`weather_requests_total{host}` counts the requests. The counters live in memory: a restart forgets them.
+
+After `429 Too Many Requests` the whole host is left alone for `Retry-After`, or two minutes.
+
+With `IDLE_SECONDS=86400` only the places with users are polled at the normal pace. The reader says who asks:
+
+- `/api/weather?place=<id>&for=user`: a person. The place, its country's stations and warnings are in use for the next
+  three hours; the data are fresh.
+- `for=check`: a program that knows of users there. The place stays in use, the models are asked every 6 hours, the instruments normally.
+- without `for`: whoever looks at what there is. An unused place is polled once in `IDLE_SECONDS`, and `generated_at` is the
+  time of its forecast, so the reader can say how old it is.
+
+The main place follows the same rule. While nobody uses it, `weather_place_active` is 0 and its values are absent from
+`/metrics` between the polls; multiply an "old forecast" alert by it.
 
 ## Metrics
 
@@ -121,8 +153,8 @@ expired warnings disappear), `weather_warning_onset_timestamp_seconds` and
 Exporter: `weather_up` (1 while the forecast is fresh) and, per `source`, `weather_source_up`,
 `weather_source_last_success_timestamp_seconds`, `weather_source_errors_total`,
 `weather_source_poll_duration_seconds`, `weather_source_interval_seconds`. For all places, the main one too:
-`weather_place_source_silent_seconds{country,place,source}`, the time since the source last answered for
-that place (`country` is the prefix of the place id, `cy` without one). Alert on
+`weather_place_source_silent_seconds{country,place,source}`, the time since the source began to fail for
+that place, 0 while it answers; only the places in use are listed (`country` is the prefix of the place id, `cy` without one). Alert on
 `min by (country, source)` to hear about a dead source and not about one airport closed for the night.
 
 ## JSON for apps
@@ -142,17 +174,19 @@ or `kktc`), and `warning_sources` says which services have fresh data.
 `timezone` is needed outside the main time zone. For Russia `roshydromet_area` (`Москва`) replaces the Cypriot warnings by those of
 [Roshydromet](https://meteoinfo.ru/). For Georgia `georgia_station` is the station code of [air.gov.ge](https://air.gov.ge/) (`air_station` is then its name for the
 reader), and `warnings: "off"` turns the Cypriot warnings off: `warnings` is `null`, `warning_sources` is empty.
+For Armenia `armenia_city` is the slug of a city of [airquality.am](https://airquality.am/en/open-data/api), whose API asks to be cited; the reading
+has `network: true`: such sensors do not tell smoke from dust. An official forecast older than two days is `null`.
 For Israel `ims_city` is the English name in the XML forecasts of the [Israel Meteorological Service](https://ims.gov.il/en/CurrentDataXML) (the daily
 one for 15 cities; for smaller towns the days are made of its forecast for 02, 08, 14 and 20 o'clock) and `ims_areas` lists its warning areas in
 MeteoAlarm (`Zevulun Valley`), which replace the Cypriot warnings. `kktc_station` and `kktc_forecast` name a row in the station and three-day forecast tables of the
 [KKTC Meteoroloji Dairesi](http://kktcmeteor.org/). Then
 `STATIONS` (`stations`) lists instruments: `id` (an ICAO code, read as METAR, or a five-digit WMO number, read as SYNOP from
 ogimet.com), `name`, `latitude`, `longitude` and `country` (the two-letter prefix of place ids, empty for Cyprus). Every document
-then has `stations`: the latest temperature of each of them, `near: true` within 80 km of the place in the same country. The reader
+then has `stations`: the latest temperature of each of them, `near: true` within 80 km; only the stations of the place's country are listed. The reader
 picks the nearest one itself, so nobody's location has to be sent here.
 
 `/api/weather?place=<id>` answers for that place and every document lists them all in `places`. Other
-places are fetched only when somebody asks, with the same poll intervals; they have no metrics.
+places are fetched only when somebody asks, the forecast at most every 30 minutes; they have no metrics.
 An unknown place is 404.
 
 `GET /api/history[?place=<id>]` returns the last seven full days and today so far by the hour, oldest first: `hours` with

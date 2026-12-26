@@ -147,9 +147,9 @@ class PollerTest(unittest.TestCase):
         poller, clock, calls = self.make()
         poller.poll_due()
         self.assertEqual(calls, ["forecast", "metar"])
-        clock[0] += 600  # metar every 600 s, forecast every 900 s
+        clock[0] += 900  # forecast every 900 s, metar every 1200 s
         poller.poll_due()
-        self.assertEqual(calls, ["forecast", "metar", "metar"])
+        self.assertEqual(calls, ["forecast", "metar", "forecast"])
         text, ok = poller.metrics()
         self.assertTrue(ok)
         self.assertEqual(value(text, "weather_up"), 1)
@@ -162,7 +162,7 @@ class PollerTest(unittest.TestCase):
         poller, clock, calls = self.make()
         poller.poll_due()
         poller.sources[1].fetch = lambda: (_ for _ in ()).throw(ConnectionError("metar down"))
-        clock[0] += 600
+        clock[0] += 1200
         with redirect_stdout(StringIO()) as out:
             poller.poll_due()
         self.assertIn("metar down", out.getvalue())
@@ -170,7 +170,7 @@ class PollerTest(unittest.TestCase):
         self.assertEqual(value(text, "weather_source_up", source="metar"), 0)
         self.assertEqual(value(text, "weather_source_errors_total", source="metar"), 1)
         self.assertIn('source="station"', text, "last good data is kept for a while")
-        clock[0] += 3 * 600
+        clock[0] += 3 * 1200
         text = poller.metrics()[0]
         self.assertNotIn('source="station"', text, "dropped after three intervals")
 
@@ -559,6 +559,29 @@ class RussiaTest(unittest.TestCase):
         self.assertTrue(wx.place_info({"id": "x", "latitude": 1, "longitude": 1})["warnings"])
         self.assertTrue({"air_station", "air_silam", "air_global"} <= wx.sources(place, warnings=False).keys())
 
+    def test_armenian_sensors_and_stale_forecast(self):
+        region = {"slug": "yerevan", "measurement_time": "2026-12-26T20:16:09+04:00", "pm2.5": 118.9, "pm10": 193.5, "no2": None, "station_count": 151}
+        got = wx.read_armenia_air(region, "Yerevan")
+        self.assertEqual((got["id"], got["pm2_5"], got["ozone"], got["network"], got["dust_waves"]), ("Yerevan", 118.9, None, True, []))
+        self.assertEqual(got["time"], datetime(2026, 12, 26, 16, 16, 9, tzinfo=timezone.utc).timestamp())
+        self.assertGreater(got["aqi"], 80)
+        for bad in ({"station_count": 3}, {"pm10": None}, {"measurement_time": None}):
+            with self.assertRaises(ValueError):
+                wx.read_armenia_air({**region, **bad}, "Yerevan")
+        raw = {"id": "am-yerevan", "latitude": 40.1777, "longitude": 44.5126, "timezone": "Asia/Yerevan", "wmo_city": "66", "armenia_city": "yerevan",
+               "air_station": "Yerevan", "warnings": "off"}
+        self.assertTrue({"official", "air_station", "air_silam", "air_global"} <= wx.sources(wx.place_info(raw), warnings=False).keys())
+        issued = datetime(2026, 12, 21, 8, tzinfo=timezone.utc).timestamp()  # noon in Yerevan
+        answer = {"city": {"timeZone": "+0400", "forecast": {"issueDate": "2026-12-21 12:00:00", "forecastDay": [
+            {"forecastDate": "2026-12-23", "weather": "Cloudy", "minTemp": "-4", "maxTemp": "3"}]}}}
+        self.assertEqual(wx.json_official(answer, issued + 86400)["official"]["days"][0]["temperature_max"], 3)
+        self.assertIsNone(wx.json_official(answer, issued + 49 * 3600)["official"], "nobody updates it")
+        now = [issued + 3600]
+        main = wx.Poller({"forecast": (lambda: FORECAST, wx.build_forecast)}, lambda: now[0])
+        places = wx.Places(main, [raw], lambda p: wx.Poller({"forecast": (lambda: FORECAST, wx.build_forecast), "official": (lambda: answer, wx.no_metrics)}, main.clock, p))
+        doc = json.loads(places.document("am-yerevan"))
+        self.assertEqual((doc["official"]["service"], doc["warnings"], doc["warning_sources"]), ("armenia", None, {}))
+
     def test_place_outside_the_european_grids(self):
         raw = {"id": "ru-tomsk", "latitude": 56.484, "longitude": 84.948, "timezone": "Asia/Tomsk"}
         place = wx.place_info(raw)
@@ -707,8 +730,10 @@ class HttpTest(unittest.TestCase):
         now[0] += 7200
         places.document("il-haifa")
         text = places.silence()
-        for source, seconds in (("forecast", 0), ("official", 7200), ("dead", 7200)):
+        for source, seconds in (("forecast", 0), ("official", 0), ("dead", 7200)):
             self.assertIn(f'weather_place_source_silent_seconds{{country="il",place="il-haifa",source="{source}"}} {seconds}\n', text)
+        now[0] += 3600
+        self.assertIn('source="official"} 3600\n', places.silence(), "since the first failure")
 
     def test_answers_may_be_packed(self):
         text = "\u05d7\u05d9\u05e4\u05d4"
@@ -733,6 +758,175 @@ class HttpTest(unittest.TestCase):
         self.assertIn("latitude=34.7754", wx.forecast_url())
         self.assertEqual(set(wx.sources()), {"forecast", "air_quality", "air_global", "air_silam", "metar", "official", "warnings"})
         self.assertEqual([wx.optional(v) for v in ("off", "None", "-", "LCPH", "")], ["", "", "", "LCPH", ""])
+
+
+class IdleTest(unittest.TestCase):
+    """IDLE_SECONDS: only the places with users are polled at the normal pace."""
+
+    def setUp(self):
+        self.now, self.asked, self.broken = [float(NOW)], [], set()
+
+        def source(place, name, data, build=wx.no_metrics):
+            def fetch():
+                self.asked.append((place, name))
+                if name in self.broken:
+                    raise OSError("no answer")
+                return data
+            return fetch, build
+        clock = lambda: self.now[0]
+        self.main = wx.Poller({"forecast": source("paphos", "forecast", FORECAST, wx.build_forecast), "warnings": source("paphos", "warnings", WARNINGS),
+                               "metar": source("paphos", "metar", METAR, wx.build_metar)}, clock, idle=86400)
+        self.places = wx.Places(self.main, [
+            {"id": "paphos", "name": "Paphos", "latitude": wx.LATITUDE, "longitude": wx.LONGITUDE},
+            {"id": "limassol", "name": "Limassol", "latitude": 34.7, "longitude": 33.0},
+            {"id": "ru-moscow", "name": "Moscow", "latitude": 55.7, "longitude": 37.6, "roshydromet_area": "Moscow"}],
+            lambda p: wx.Poller({"forecast": source(p["id"], "forecast", FORECAST), "metar": source(p["id"], "metar", METAR)}, clock, p, idle=86400),
+            stations=[{"id": "UUWW", "name": "Vnukovo", "latitude": 55.6, "longitude": 37.3, "country": "ru"},
+                      {"id": "LCPH", "name": "Paphos", "latitude": 34.7, "longitude": 32.5}])
+        for country, poller in self.places.instruments.items():
+            s, = poller.sources
+            s.fetch, s.build = source("stations " + (country or "cy"), "metar", {})
+
+    def day(self, reader, place="limassol", step=1800):
+        """Requests of a day when somebody comes every half an hour and the schedule of the main place runs."""
+        self.asked.clear()
+        for _ in range(86400 // step):
+            self.now[0] += step
+            self.main.refresh()
+            if place:
+                self.places.document(place, reader)
+        return {k: self.asked.count(k) for k in self.asked}
+
+    def test_without_users_once_a_day(self):
+        self.assertEqual(self.day("", None), {("paphos", n): 1 for n in ("forecast", "warnings", "metar")})
+        found = self.day("")
+        self.assertEqual(found[("limassol", "forecast")], 1)
+        self.assertEqual(max(found.values()), 1, "a look at the web page does not make the place used")
+        doc = json.loads(self.places.document("limassol"))
+        self.assertEqual(doc["generated_at"], doc["sources"]["forecast"]["updated"], "the reader sees how old it is")
+        self.assertLess(doc["generated_at"], self.now[0] - 3600)
+        self.assertTrue(self.main.healthy(), "a day-old forecast of an unused place is not a failure")
+        self.assertNotIn("weather_temperature_celsius", self.main.metrics()[0], "but the graphs do not draw it as the current one")
+        self.assertIn('weather_place_active{location="Paphos"} 0', self.main.metrics()[0])
+        self.assertEqual(self.places.silence(), "", "nobody to warn")
+
+    def test_users_get_fresh_data_and_only_their_country_is_polled(self):
+        self.day("")
+        found = self.day("user")
+        self.assertEqual((found[("limassol", "forecast")], found[("limassol", "metar")], found[("paphos", "warnings")]), (48, 48, 48))
+        self.assertLessEqual(found.get(("paphos", "forecast"), 0), 1, "the warnings are shared, the forecast of the main place is not")
+        self.assertFalse([k for k in found if "moscow" in k[0] or k[0] == "stations ru"])
+        self.assertIn('place="limassol"', self.places.silence())
+        self.assertNotIn('moscow', self.places.silence())
+
+    def test_a_check_leaves_the_models_alone(self):
+        self.day("user")
+        found = self.day("check", step=3600)
+        self.assertEqual((found[("limassol", "forecast")], found[("limassol", "metar")]), (4, 24))
+        self.assertTrue(json.loads(self.places.document("limassol", "check"))["sources"]["forecast"]["ok"])
+
+    def test_used_main_place_is_polled_on_schedule_until_the_users_leave(self):
+        self.now[0] += 86400
+        self.places.document("paphos", "user")
+        self.asked.clear()
+        for _ in range(48):
+            self.now[0] += 900
+            self.main.refresh()
+        self.assertEqual(self.asked.count(("paphos", "forecast")), wx.ACTIVE_SECONDS // 900 - 1)
+
+    def test_failures_are_repeated_less_and_less_often(self):
+        self.broken.add("forecast")
+        self.day("", None, 300)
+        self.assertLess(self.asked.count(("paphos", "forecast")), 100)
+        self.now[0] += 86400
+        src, gaps = self.main.sources[0], []
+        src.failures = 0
+        for _ in range(4):
+            self.main.poll(src)
+            gaps.append(src.next_at - self.now[0])
+        self.assertEqual(gaps, [300, 600, 900, 900])
+        src.fetch = unittest.mock.Mock(side_effect=urllib.error.HTTPError("u", 429, "", None, None))
+        self.main.poll(src)
+        self.assertEqual(src.next_at - self.now[0], 3600, "asked to come later")
+
+    def test_page_that_did_not_change_is_no_failure(self):
+        page = wx.SharedPage("https://example.org/", 0)
+        same = urllib.error.HTTPError("u", 304, "Not Modified", None, None)
+        with unittest.mock.patch.object(wx, "http_get", side_effect=[same, "page", same]):
+            with self.assertRaises(urllib.error.HTTPError):
+                page.get()
+            self.assertEqual([page.get(), page.get()], ["page", "page"])
+
+    def test_reader_that_hung_up_is_not_logged(self):
+        server = wx.Server(("127.0.0.1", 0), wx.make_handler(self.main))
+        try:
+            for error, expected in ((ConnectionResetError(), 0), (ValueError(), 1)):
+                with unittest.mock.patch.object(ThreadingHTTPServer, "handle_error") as said:
+                    try:
+                        raise error
+                    except Exception:
+                        server.handle_error(None, ("127.0.0.1", 1))
+                self.assertEqual(said.call_count, expected)
+        finally:
+            server.server_close()
+
+    def test_host_that_refused_is_left_alone(self):
+        now, sent = [0.0], []
+        refusal = urllib.error.HTTPError("u", 429, "", {"Retry-After": "600"}, None)
+        with unittest.mock.patch.object(wx, "HOSTS", wx.Hosts(lambda: now[0])), \
+                unittest.mock.patch.object(wx.urllib.request, "urlopen", side_effect=lambda *a, **k: sent.append(1) or (_ for _ in ()).throw(refusal)):
+            for wait, expected in ((0, 1), (500, 1), (101, 2)):
+                now[0] += wait
+                with self.assertRaises(OSError):
+                    wx.http_get("https://api.example.org/x?place=1")
+                self.assertEqual(len(sent), expected)
+            self.assertIn('weather_requests_total{host="api.example.org"} 2', wx.HOSTS.metrics())
+
+    def test_limits_of_the_services_are_kept(self):
+        """A quarter of every limit is never used, and the places without users stop much earlier."""
+        self.assertEqual(wx.cost("open-meteo.com", "https://api.open-meteo.com/v1/forecast?hourly=a,b,c"), 1)
+        self.assertGreater(wx.cost("open-meteo.com", wx.forecast_url()), 3, "more than 30 variables are more than 3 calls")
+        self.assertEqual(wx.cost("api.mymemory.translated.net", wx.TRANSLATE_URL + "?q=abcde&langpair=tr|en"), 5)
+        now = [0.0]
+
+        def spend(hosts, host, url, step):
+            n = 0
+            try:
+                while n < 20000:
+                    hosts.ask(host, url)
+                    n, now[0] = n + 1, now[0] + step
+            except OSError:
+                pass
+            return n
+        ten = "https://api.open-meteo.com/v1/forecast?hourly=" + ",".join("v" * 10)
+        for host, step, idle, expected in (("api.open-meteo.com", 0, False, 450), ("api.open-meteo.com", 0, True, 240), ("marine-api.open-meteo.com", 0.5, False, 3750),
+                                           ("api.open-meteo.com", 3, False, 7500), ("aviationweather.gov", 0, False, 75), ("example.org", 0, False, 45), ("example.org", 60, False, 750)):
+            now[0], hosts = 0.0, wx.Hosts(lambda: now[0])
+            hosts.reader.idle = idle
+            self.assertEqual(spend(hosts, host, ten, step), expected, (host, step, idle))
+        self.assertIn('weather_quota_used_ratio{host="example.org"} 0.75', hosts.metrics())
+        # the turn of a window does not give the limit twice
+        now[0], hosts = 59.0, wx.Hosts(lambda: now[0])
+        spend(hosts, "aviationweather.gov", "", 0)
+        now[0] = 61.0
+        self.assertLess(spend(hosts, "aviationweather.gov", "", 0), 5)
+        now[0] += 86400 * 2
+        self.assertEqual(spend(hosts, "aviationweather.gov", "", 0), 75, "the next day everything is served again")
+
+    def test_place_without_users_gives_way(self):
+        with unittest.mock.patch.object(wx, "HOSTS", wx.Hosts(lambda: self.now[0])) as hosts:
+            p = self.places.pollers["limassol"]
+            seen = []
+            p.sources[0].fetch = lambda: seen.append(hosts.reader.idle) or FORECAST
+            self.places.document("limassol")
+            p.touch()
+            self.now[0] += 86400
+            self.places.document("limassol", "user")
+        self.assertEqual(seen, [True, False])
+
+    def test_forecast_of_other_places_is_asked_less_often(self):
+        made = self.places.make(wx.place_info({"id": "x", "name": "X", "latitude": 1, "longitude": 2}))
+        self.assertEqual(next(s.interval for s in made.sources if s.name == "forecast"), 1800)
 
 
 class StationsTest(unittest.TestCase):
@@ -764,7 +958,7 @@ class StationsTest(unittest.TestCase):
         with unittest.mock.patch.object(wx, "http_get", lambda *a, **k: json.dumps(reports)):
             places = wx.Places(main, [{"id": "paphos", "name": "Пафос", "latitude": wx.LATITUDE, "longitude": wx.LONGITUDE}], stations=stations)
             doc = json.loads(places.document("paphos"))
-        self.assertEqual([(s["id"], s["near"]) for s in doc["stations"]], [("LCPH", True), ("LCLK", False), ("UUWW", False)])
+        self.assertEqual([(s["id"], s["near"]) for s in doc["stations"]], [("LCPH", True), ("LCLK", False)], "a station of another country tells nothing")
         self.assertIsNotNone(doc["stations"][0]["temperature"])
 
 if __name__ == "__main__":
