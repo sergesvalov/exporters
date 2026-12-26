@@ -138,7 +138,10 @@ or `kktc`), and `warning_sources` says which services have fresh data.
 `name`, `latitude`, `longitude` and optional `region`, `metar`, `wmo_city`. For Northern Cyprus
 `timezone` is needed outside the main time zone. For Russia `roshydromet_area` (`Москва`) replaces the Cypriot warnings by those of
 [Roshydromet](https://meteoinfo.ru/). For Georgia `georgia_station` is the station code of [air.gov.ge](https://air.gov.ge/) (`air_station` is then its name for the
-reader), and `warnings: "off"` turns the Cypriot warnings off: `warnings` is `null`, `warning_sources` is empty. `kktc_station` and `kktc_forecast` name a row in the station and three-day forecast tables of the
+reader), and `warnings: "off"` turns the Cypriot warnings off: `warnings` is `null`, `warning_sources` is empty.
+For Israel `ims_city` is the English name in the XML forecasts of the [Israel Meteorological Service](https://ims.gov.il/en/CurrentDataXML) (the daily
+one for 15 cities; for smaller towns the days are made of its forecast for 02, 08, 14 and 20 o'clock) and `ims_areas` lists its warning areas in
+MeteoAlarm (`Zevulun Valley`), which replace the Cypriot warnings. `kktc_station` and `kktc_forecast` name a row in the station and three-day forecast tables of the
 [KKTC Meteoroloji Dairesi](http://kktcmeteor.org/). Then
 `STATIONS` (`stations`) lists instruments: `id` (an ICAO code, read as METAR, or a five-digit WMO number, read as SYNOP from
 ogimet.com), `name`, `latitude`, `longitude` and `country` (the two-letter prefix of place ids, empty for Cyprus). Every document

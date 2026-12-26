@@ -395,7 +395,7 @@ class KktcTest(unittest.TestCase):
 
     def test_page_is_shared_by_places(self):
         calls, pages = [], wx.SharedPage(wx.KKTC_URL + "x", 100)
-        with unittest.mock.patch.object(wx, "http_get", lambda url, accept: calls.append(url) or "page"):
+        with unittest.mock.patch.object(wx, "http_get", lambda url, accept, encoding: calls.append(url) or "page"):
             pages.get(), pages.get()
         self.assertEqual(calls, ["http://kktcmeteor.org/x"])
 
@@ -595,6 +595,70 @@ class RussiaTest(unittest.TestCase):
     def test_pollen_mean_needs_a_whole_day(self):
         hourly = {"time": [f"2026-04-01T{h:02}:00" for h in range(24)] + ["2026-04-02T00:00"], "birch_pollen": [0, 100] * 12 + [500]}
         self.assertEqual(wx.daily_mean(hourly, "birch_pollen"), {"2026-04-01": 50.0})
+
+
+class IsraelTest(unittest.TestCase):
+    DAILY = """<?xml version="1.0" encoding="ISO-8859-8"?><F><Identification><IssueDateTime>2026-12-26 17:24</IssueDateTime></Identification>
+      <Location><LocationMetaData><LocationNameEng>Haifa</LocationNameEng></LocationMetaData><LocationData>
+      <TimeUnitData><Date>2026-12-26</Date><Element><ElementName>Minimum temperature</ElementName><ElementValue>14</ElementValue></Element></TimeUnitData>
+      <TimeUnitData><Date>2026-12-27</Date><Element><ElementName>Maximum temperature</ElementName><ElementValue>20</ElementValue></Element>
+      <Element><ElementName>Minimum temperature</ElementName><ElementValue>12</ElementValue></Element>
+      <Element><ElementName>Weather code</ElementName><ElementValue>1220</ElementValue></Element></TimeUnitData></LocationData></Location></F>"""
+    AREAS = ["zevulun valley", "carmel mt."]
+
+    @staticmethod
+    def hours(rows):
+        return "<F><Location><LocationMetaData><LocationNameEng>Arad </LocationNameEng></LocationMetaData>" + "".join(
+            f"<Forecast><ForecastTime>{at}</ForecastTime><Temperature>{t}</Temperature><WeatherCode>{code}</WeatherCode></Forecast>"
+            for at, t, code in rows) + "</Location></F>"
+
+    @staticmethod
+    def feed(*areas, onset="2026-12-06T09:00:00+00:00", expires="2026-12-06T18:00:00+00:00"):
+        return "".join(f"""<entry><title>Orange Fog Warning issued for Israel - {a}</title><cap:areaDesc>{a}</cap:areaDesc>
+          <cap:onset>{onset}</cap:onset><cap:expires>{expires}</cap:expires></entry>""" for a in areas)
+
+    @staticmethod
+    def atom(entries):
+        return f'<feed xmlns="http://www.w3.org/2005/Atom" xmlns:cap="urn:oasis:names:tc:emergency:cap:1.2">{entries}</feed>'
+
+    def test_daily_forecast(self):
+        got = wx.read_ims_daily(self.DAILY, "Haifa")
+        self.assertEqual((got["service"], got["issued"]), ("ims", "2026-12-26 17:24"))
+        self.assertEqual(got["days"], [{"date": "2026-12-26", "weather": "", "temperature_min": 14, "temperature_max": None},
+                                       {"date": "2026-12-27", "weather": "Partly Cloudy", "temperature_min": 12, "temperature_max": 20}])
+        self.assertIsNone(wx.read_ims_daily(self.DAILY, "Arad"))
+        self.assertEqual(wx.json_part("official", got, NOW), {"official": got})
+
+    def test_small_town_has_four_hours_a_day(self):
+        rows = [(f"2026-12-28 {h}:00:00", t, c) for h, t, c in (("02", 9.5, 1230), ("08", 9, 1140), ("14", 15.2, 1250), ("20", 11, 1250))]
+        day = {"date": "2026-12-28", "weather": "Rain", "temperature_min": 9, "temperature_max": 15.2}
+        self.assertEqual(wx.read_ims_hours(self.hours([*rows, ("2026-12-29 02:00:00", 5, 1250)]), "Arad")["days"], [day], "a cut day is no day")
+        rows[1] = ("2026-12-28 08:00:00", 9, 1230)
+        self.assertEqual(wx.read_ims_hours(self.hours(rows), "Arad")["days"][0]["weather"], "Clear", "the sky of the afternoon")
+        with self.assertRaises(ValueError):
+            wx.read_ims_hours(self.hours(rows), "Eilat")
+
+    def test_warnings_of_the_own_areas_once(self):
+        now = datetime(2026, 12, 6, 8, tzinfo=timezone.utc).timestamp()
+        got = wx.ims_warnings(self.atom(self.feed("Zevulun Valley", "Carmel Mt.", "Gush Dan")), self.AREAS, now)
+        self.assertEqual([(w["service"], w["area"], w["level"], w["type"]) for w in got], [("ims", "Zevulun Valley, Carmel Mt.", "orange", "fog")])
+        later = self.feed("Zevulun Valley", "Carmel Mt.", onset="2026-12-06T15:00:00+00:00", expires="2026-12-06T21:00:00+00:00")
+        got = wx.ims_warnings(self.atom(self.feed("Zevulun Valley", "Carmel Mt.") + later), self.AREAS, now)
+        self.assertEqual([w["expires"] - w["onset"] for w in got], [12 * 3600], "a renewed warning is the same one")
+        self.assertEqual(wx.ims_warnings(self.atom(self.feed("Gush Dan")), self.AREAS, now), [])
+
+    def test_document_has_no_cypriot_warnings(self):
+        main = wx.Poller({"forecast": (lambda: FORECAST, wx.build_forecast),
+                          "warnings": (lambda: WARNINGS, lambda m, d: wx.build_warnings(m, d, NOW))}, clock=lambda: float(NOW))
+        main.poll_due()
+        haifa = {"id": "il-haifa", "name": "Хайфа", "region": "Израиль", "latitude": 32.8191, "longitude": 34.9983,
+                 "timezone": "Asia/Jerusalem", "ims_city": "Haifa", "ims_areas": ["Zevulun Valley"]}
+        self.assertTrue({"official", "ims"} <= wx.sources(wx.place_info(haifa), warnings=False).keys())
+        places = wx.Places(main, [haifa], lambda p: wx.Poller(
+            {"forecast": (lambda: FORECAST, wx.build_forecast), "ims": (lambda: [], wx.no_metrics),
+             "official": (lambda: wx.read_ims_daily(self.DAILY, "Haifa"), wx.no_metrics)}, main.clock, p))
+        doc = json.loads(places.document("il-haifa"))
+        self.assertEqual((doc["warnings"], doc["warning_sources"], doc["official"]["service"]), ([], {"ims": True}, "ims"))
 
 
 class HttpTest(unittest.TestCase):

@@ -40,7 +40,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.10.2"
+__version__ = "1.11.0"
 
 
 def load_config(path):
@@ -107,6 +107,7 @@ INTERVALS = {  # seconds between polls of each source (minimum 60)
     "air_global": 3600,
     "air_silam": 10800,  # computed once a day, a slow server
     "roshydromet": 1800,
+    "ims": 900,
     "kktc_official": 3600,
     "kktc_warnings": 1800,
     "marine": 3600,
@@ -134,6 +135,7 @@ GEORGIA_AIR_URL = "https://air.gov.ge/api/get_data_1hour/"  # National Environme
 SILAM_URL = "https://thredds.silam.fmi.fi/thredds/ncss/grid/silam_europe_v6_1_1/silam_europe_v6_1_1_best.ncd"
 SILAM_GLOBAL_URL = "https://thredds.silam.fmi.fi/thredds/ncss/grid/silam_glob_v6_1_sfc/silam_glob_v6_1_sfc_best.ncd"
 ROSHYDROMET_URL = "https://meteoinfo.ru/hmc-output/cap/cap-feed/ru/atom.xml"  # in the WMO register of alerting authorities
+IMS_URL = "https://ims.gov.il/sites/default/files/ims_data/xml_files/"  # Israel Meteorological Service, open XML files
 TRANSLATE_URL = "https://api.mymemory.translated.net/get"  # keyless, 5000 characters a day
 KKTC_URL = "http://kktcmeteor.org/"  # no HTTPS there
 METEOALARM_URL = "https://feeds.meteoalarm.org/feeds/meteoalarm-legacy-atom-{}"
@@ -391,15 +393,16 @@ def warning_level_type(title, severity):
     return level, ""
 
 
-def read_warnings(xml_text, now):
+def read_warnings(xml_text, now, areas=None, service="meteoalarm"):
     """Warnings in force or announced, as dicts; cancelled, expired and foreign areas are skipped."""
+    areas = METEOALARM_AREAS if areas is None else areas
     root = ET.fromstring(xml_text)
     if root.tag != A + "feed":
         raise ValueError("unexpected response: not an Atom feed")
     out = []
     for e in root.findall(A + "entry"):
         area = html.unescape(html.unescape(e.findtext(CAP + "areaDesc") or "")).strip()
-        if METEOALARM_AREAS and area.lower() not in METEOALARM_AREAS:
+        if areas and area.lower() not in areas:
             continue
         if (e.findtext(CAP + "message_type") or "Alert") == "Cancel" or (e.findtext(CAP + "status") or "Actual") != "Actual":
             continue
@@ -408,7 +411,7 @@ def read_warnings(xml_text, now):
         if expires is not None and expires <= now:
             continue
         level, kind = warning_level_type(html.unescape(e.findtext(A + "title") or ""), e.findtext(CAP + "severity"))
-        out.append({"service": "meteoalarm", "area": area, "level": level, "type": kind, "onset": onset, "expires": expires})
+        out.append({"service": service, "area": area, "level": level, "type": kind, "onset": onset, "expires": expires})
     return out
 
 
@@ -667,13 +670,14 @@ def place_info(p):
             "kktc_station": str(p.get("kktc_station") or ""), "kktc_forecast": str(p.get("kktc_forecast") or ""),
             "air_station": optional(p.get("air_station") or ""), "sea": as_bool(p.get("sea") or "false"),
             "timezone": str(p.get("timezone") or TIMEZONE), "roshydromet_area": str(p.get("roshydromet_area") or ""),
-            "georgia_station": str(p.get("georgia_station") or ""), "warnings": as_bool(p.get("warnings", "true"))}
+            "georgia_station": str(p.get("georgia_station") or ""), "ims_city": str(p.get("ims_city") or ""),
+            "ims_areas": [str(a).lower() for a in p.get("ims_areas") or []], "warnings": as_bool(p.get("warnings", "true"))}
 
 
 HOME = {"id": "", "name": LOCATION_NAME, "region": "", "latitude": LATITUDE, "longitude": LONGITUDE,
         "metar": METAR_STATION, "wmo_city": WMO_CITY_ID, "kktc_station": "", "kktc_forecast": "",
         "air_station": AIR_STATION, "sea": SEA, "timezone": TIMEZONE, "roshydromet_area": "",
-        "georgia_station": "", "warnings": True}
+        "georgia_station": "", "ims_city": "", "ims_areas": [], "warnings": True}
 
 
 # --- Northern Cyprus: the KKTC Meteoroloji Dairesi publishes its data as HTML tables -----------
@@ -1006,16 +1010,77 @@ class RoshydrometArea:
         return translated(prolonged([w for w in found if w]), "ru")
 
 
+# --- Israel: the Meteorological Service publishes its forecasts as XML files, the warnings go through MeteoAlarm ---
+IMS_SKY = {"1010": "Sandstorm", "1020": "Thunderstorms", "1060": "Snow", "1070": "Light Snow", "1080": "Sleet", "1140": "Rain",
+           "1160": "Fog", "1220": "Partly Cloudy", "1230": "Cloudy", "1250": "Clear", "1260": "Windy", "1510": "Heavy Rain",
+           "1520": "Snow", "1530": "Light Rain", "1540": "Light Rain", "1560": "Light Rain", "1570": "Dust"}
+IMS_WORST = ("1520", "1510", "1020", "1060", "1140", "1080", "1070", "1010", "1540", "1530", "1560", "1570")  # a day is named after these
+
+
+def ims_location(document, city):
+    root = ET.fromstring(document)
+    found = next((x for x in root.iter("Location") if (x.findtext(".//LocationNameEng") or "").strip() == city), None)
+    return found, re.sub(r"\s+", " ", root.findtext("Identification/IssueDateTime") or "")
+
+
+def read_ims_daily(document, city):
+    """Days of the official forecast for 15 cities, or None when the city is not among them."""
+    found, issued = ims_location(document, city)
+    if found is None:
+        return None
+    days = []
+    for unit in found.iter("TimeUnitData"):
+        values = {e.findtext("ElementName"): e.findtext("ElementValue") for e in unit.iter("Element")}
+        days.append({"date": unit.findtext("Date"), "weather": IMS_SKY.get(values.get("Weather code"), ""),
+                     "temperature_min": number(values.get("Minimum temperature")), "temperature_max": number(values.get("Maximum temperature"))})
+    return {"service": "ims", "issued": issued, "days": days}
+
+
+def read_ims_hours(document, city):
+    """The same from the forecast of smaller towns: 02, 08, 14 and 20 o'clock, so the night may be a degree colder."""
+    found, issued = ims_location(document, city)
+    dates = {}
+    for f in found.iter("Forecast") if found is not None else ():
+        date, _, hour = (f.findtext("ForecastTime") or "").partition(" ")
+        temperature = number(f.findtext("Temperature"))
+        if temperature is not None:
+            dates.setdefault(date, {})[hour[:2]] = (temperature, f.findtext("WeatherCode"))
+    days = []
+    for date, hours in dates.items():
+        if len(hours) < 4:  # the last day is cut
+            continue
+        codes = [code for _, code in hours.values()]
+        code = next((c for c in IMS_WORST if c in codes), hours.get("14", (None, codes[0]))[1])
+        days.append({"date": date, "weather": IMS_SKY.get(code, ""), "temperature_min": min(t for t, _ in hours.values()),
+                     "temperature_max": max(t for t, _ in hours.values())})
+    if not days:
+        raise ValueError(f"no forecast for {city} in the file")
+    return {"service": "ims", "issued": issued, "days": days}
+
+
+def ims_forecast(city):
+    return read_ims_daily(IMS_DAILY.get(), city) or read_ims_hours(IMS_HOURS.get(), city)
+
+
+def ims_warnings(document, areas, now):
+    """A warning is listed once for every area: the same words and hours are one warning."""
+    same = {}
+    for w in read_warnings(document, now, areas, "ims"):
+        same.setdefault((w["level"], w["type"], w["onset"], w["expires"]), []).append(w)
+    return prolonged([{**found[0], "area": ", ".join(dict.fromkeys(w["area"] for w in found))} for found in same.values()])
+
+
 class SharedPage:
     """One page serves all places of a source: fetched once per interval, whoever asks."""
 
-    def __init__(self, url, seconds):
+    def __init__(self, url, seconds, encoding="utf-8"):
         self.url, self.seconds, self.lock, self.at, self.text = url, seconds, threading.Lock(), None, ""
+        self.encoding = encoding
 
     def get(self):
         with self.lock:
             if self.at is None or time.monotonic() - self.at >= self.seconds:
-                self.text = http_get(self.url, "text/html, " + FEED_ACCEPT)
+                self.text = http_get(self.url, "text/html, " + FEED_ACCEPT, encoding=self.encoding)
                 self.at = time.monotonic()
             return self.text
 
@@ -1023,6 +1088,9 @@ class SharedPage:
 KKTC_STATIONS = SharedPage(KKTC_URL + "sondurumlar/kktc-geneltablo", INTERVALS["kktc_station"] - 60)
 KKTC_FORECAST = SharedPage(KKTC_URL + "tahminler/3gundetayli", INTERVALS["kktc_official"] - 60)
 ROSHYDROMET = SharedPage(ROSHYDROMET_URL, INTERVALS["roshydromet"] - 60)
+IMS_DAILY = SharedPage(IMS_URL + "isr_cities.xml", INTERVALS["official"] - 60, "iso-8859-8")
+IMS_HOURS = SharedPage(IMS_URL + "isr_cities_1week_6hr_forecast.xml", INTERVALS["official"] - 60)
+IMS_WARNINGS = SharedPage(METEOALARM_URL.format("israel"), INTERVALS["ims"] - 60)
 CYPRUS_AIR = SharedPage(CYPRUS_AIR_URL, INTERVALS["air_station"] - 60)
 
 
@@ -1069,7 +1137,7 @@ def json_part(name, data, now, offset=0):
         return {name: json_silam(data, now, offset)}
     if name in ("kktc_station", "kktc_official", "kktc_warnings"):
         return {name.split("_")[1]: data}
-    if name == "roshydromet":
+    if name in ("roshydromet", "ims"):
         return {}  # Places.document adds the warnings
     if name == "air_global":  # no pollen in the global model
         air = json_air_quality(data)["air"]
@@ -1082,16 +1150,16 @@ def json_part(name, data, now, offset=0):
     if name == "warnings":
         return {"warnings": read_warnings(data, now)}
     if name == "official":
-        return json_official(data, now)
+        return {name: data} if "days" in data else json_official(data, now)
     return {"forecast": json_forecast, "air_quality": json_air_quality, "metar": json_metar}[name](data)
 
 
 # --- Sources ----------------------------------------------------------------------------------
-def http_get(url, accept="application/json", timeout=None):
+def http_get(url, accept="application/json", timeout=None, encoding="utf-8"):
     req = urllib.request.Request(url, headers={"User-Agent": f"weather-exporter/{__version__} (+https://github.com/sergesvalov/exporters)",
                                                "Accept": accept})
     with urllib.request.urlopen(req, timeout=timeout or REQUEST_TIMEOUT) as resp:
-        return resp.read().decode("utf-8")
+        return resp.read().decode(encoding)
 
 
 def forecast_url(place=HOME):
@@ -1180,6 +1248,10 @@ def sources(place=HOME, warnings=True):
         out["kktc_official"] = (lambda: read_kktc_forecast(KKTC_FORECAST.get(), place["kktc_forecast"]), no_metrics)
     if place["roshydromet_area"]:
         out["roshydromet"] = (RoshydrometArea(place["roshydromet_area"]), no_metrics)
+    if place["ims_city"]:
+        out["official"] = (lambda: ims_forecast(place["ims_city"]), no_metrics)
+    if place["ims_areas"]:
+        out["ims"] = (lambda: ims_warnings(IMS_WARNINGS.get(), place["ims_areas"], time.time()), no_metrics)
     if place["georgia_station"]:
         out["air_station"] = (lambda: read_georgia_air(json.loads(http_get(georgia_air_url(place["georgia_station"], time.time()))),
                                                        place["georgia_station"], place["air_station"]), no_metrics)
@@ -1383,12 +1455,13 @@ class Places:
         doc = json.loads(body)
         doc["places"] = self.listing
         doc["stations"] = self.around(poller.place)
-        if poller.place.get("roshydromet_area"):  # the Cypriot services do not concern it
-            own, now = poller.fresh("roshydromet"), self.main.clock()
-            doc["warning_sources"] = {"roshydromet": own is not None}
+        service = "roshydromet" if poller.place.get("roshydromet_area") else "ims" if poller.place.get("ims_areas") else ""
+        if service:  # the Cypriot services do not concern it
+            own, now = poller.fresh(service), self.main.clock()
+            doc["warning_sources"] = {service: own is not None}
             doc["warnings"] = None if own is None else [w for w in own if w["expires"] is None or w["expires"] > now]
             if doc["official"]:
-                doc["official"]["service"] = "roshydromet"
+                doc["official"]["service"] = service
             return json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
         if not poller.place.get("warnings", True):  # no service of this country publishes them for programs
             doc["warning_sources"], doc["warnings"] = {}, None
