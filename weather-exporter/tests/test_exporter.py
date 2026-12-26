@@ -689,6 +689,27 @@ class HttpTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_silence_of_the_sources_of_every_place(self):
+        now, broken = [float(NOW)], []
+
+        def official():
+            if broken:
+                raise OSError("no answer")
+            return wx.read_ims_daily(IsraelTest.DAILY, "Haifa")
+        main = wx.Poller({"forecast": (lambda: FORECAST, wx.build_forecast)}, lambda: now[0])
+        haifa = {"id": "il-haifa", "name": "Haifa", "region": "Israel", "latitude": 32.8, "longitude": 35.0, "timezone": "Asia/Jerusalem"}
+        never = {"dead": (lambda: 1 / 0, wx.no_metrics)}
+        places = wx.Places(main, [haifa], lambda p: wx.Poller({"forecast": (lambda: FORECAST, wx.build_forecast), "official": (official, wx.no_metrics), **never}, main.clock, p))
+        self.assertEqual(places.silence(), "", "nobody has asked yet")
+        places.document("il-haifa")
+        self.assertEqual(json.loads(places.document("il-haifa"))["utc_offset_seconds"], FORECAST["utc_offset_seconds"])
+        broken.append(1)
+        now[0] += 7200
+        places.document("il-haifa")
+        text = places.silence()
+        for source, seconds in (("forecast", 0), ("official", 7200), ("dead", 7200)):
+            self.assertIn(f'weather_place_source_silent_seconds{{country="il",place="il-haifa",source="{source}"}} {seconds}\n', text)
+
     def test_answers_may_be_packed(self):
         text = "\u05d7\u05d9\u05e4\u05d4"
         for packed in (False, True):

@@ -41,7 +41,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.11.1"
+__version__ = "1.12.0"
 
 
 def load_config(path):
@@ -1273,6 +1273,7 @@ class Source:
         self.snapshot, self.lines, self.meta = "", [], {}
         self.data = None  # the last good answer, for /api/weather
         self.ok, self.success_at, self.next_at, self.errors, self.duration = False, None, 0.0, 0, 0.0
+        self.asked_at = None  # the first poll
 
     def fresh(self, now):
         return self.success_at is not None and now - self.success_at < 3 * self.interval
@@ -1292,6 +1293,7 @@ class Poller:
     def poll(self, src):
         now = self.clock()
         started = time.monotonic()
+        src.asked_at = now if src.asked_at is None else src.asked_at
         try:
             m = Metrics({"location": LOCATION_NAME})
             data = src.fetch()
@@ -1373,10 +1375,11 @@ class Poller:
         # a source without fresh data stays null: "no data" must not look like "no warnings"
         out = {"api": 1, "generated_at": round(now),
                "location": {**{k: self.place[k] for k in ("id", "name", "latitude", "longitude")}, "timezone": self.place["timezone"]},
+               "utc_offset_seconds": next((d.get("utc_offset_seconds") or 0 for name, d, _, _ in snapshot if name == "forecast" and d), 0),
                "current": None, "hourly": [], "daily": [], "station": None, "air": None, "air_global": None, "air_silam": None, "air_station": None, "official": None, "warnings": None,
                "minutes": [], "sea": None,
                "sources": {name: {"ok": ok, "updated": None if at is None else round(at)} for name, _, ok, at in snapshot}}
-        offset = next((d.get("utc_offset_seconds") or 0 for name, d, _, _ in snapshot if name == "forecast" and d), 0)
+        offset = out["utc_offset_seconds"]
         for name, data, _, _ in snapshot:
             if data is not None:
                 try:
@@ -1443,6 +1446,19 @@ class Places:
                          "air_models": ["europe", "silam", "global"] if in_europe(p.place) else ["silam", "global"]}
                         for p in self.pollers.values()]
         self.past_locks = {id(p): threading.Lock() for p in [main, *self.pollers.values()]}
+
+    def silence(self):
+        """How long every source of every place has been silent; the places nobody has asked for yet are not here."""
+        now, m = self.main.clock(), Metrics()
+        shared = [("", "", self.north), ("", "", self.instruments)]
+        for place, country, poller in [(p, country_of(p), x) for p, x in self.pollers.items()] + [x for x in shared if x[2]]:
+            with poller.lock:
+                for s in poller.sources:
+                    if s.asked_at is not None:
+                        since = s.asked_at if s.success_at is None else s.success_at
+                        m.add("weather_place_source_silent_seconds", max(0, round(now - since)), {"country": country or "cy", "place": place, "source": s.name},
+                              "Seconds since the source last answered for the place, or since the first try.")
+        return m.render()
 
     def known(self, place_id):
         return not place_id or place_id in self.pollers
@@ -1512,7 +1528,7 @@ def make_handler(poller, places=None):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path.startswith("/metrics"):
-                self._send(200, poller.metrics()[0], "text/plain; version=0.0.4; charset=utf-8")
+                self._send(200, poller.metrics()[0] + places.silence(), "text/plain; version=0.0.4; charset=utf-8")
             elif self.path.split("?")[0] in ("/api/weather", "/api/history"):
                 query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
                 place_id = (query.get("place") or [""])[0]

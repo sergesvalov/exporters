@@ -120,7 +120,10 @@ expired warnings disappear), `weather_warning_onset_timestamp_seconds` and
 
 Exporter: `weather_up` (1 while the forecast is fresh) and, per `source`, `weather_source_up`,
 `weather_source_last_success_timestamp_seconds`, `weather_source_errors_total`,
-`weather_source_poll_duration_seconds`, `weather_source_interval_seconds`.
+`weather_source_poll_duration_seconds`, `weather_source_interval_seconds`. For all places, the main one too:
+`weather_place_source_silent_seconds{country,place,source}`, the time since the source last answered for
+that place (`country` is the prefix of the place id, `cy` without one). Alert on
+`min by (country, source)` to hear about a dead source and not about one airport closed for the night.
 
 ## JSON for apps
 
