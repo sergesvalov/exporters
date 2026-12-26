@@ -158,7 +158,9 @@ Central Europe and North America Open-Meteo interpolates it from hourly models, 
 `dust_waves` of a model are the spells with 150 µg/m³ of dust or more (`start`, `end`, `peak`; `null` = outside the series), of
 `air_station` the measured ones, PM10 of 120 or more, kept in memory for three days.
 
-`air_silam` is [SILAM](https://silam.fmi.fi/) of the Finnish Meteorological Institute (0.1°, Europe up to 45° E, no key), index counted here.
+`air_silam` is [SILAM](https://silam.fmi.fi/) of the Finnish Meteorological Institute (0.1° over Europe up to 45° E, its global run of 0.2° elsewhere, no key), index counted here.
+Outside the European grids `air` is the global CAMS model and `air_global` is `null`; `air_models` of a place in `places` lists
+the models it has (`europe`, `silam`, `global`).
 `air` is the European model (CAMS regional ensemble of the EU's Copernicus programme, 0.1°), `air_global` the CAMS global
 model (0.4°, no pollen), both through Open-Meteo; `air_station` is measured: PM2.5, PM10,
 ozone, NO2 and SO2 of the reference station named by `air_station` of the place (or `AIR_STATION`), with its `time`. The

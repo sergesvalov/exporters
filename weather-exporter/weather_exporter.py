@@ -40,7 +40,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.7.0"
+__version__ = "1.8.0"
 
 
 def load_config(path):
@@ -125,6 +125,7 @@ METAR_URL = "https://aviationweather.gov/api/data/metar"
 WMO_URL = "https://worldweather.wmo.int/en/json/{}_en.json"
 CYPRUS_AIR_URL = "https://www.airquality.dli.mlsi.gov.cy/"  # Department of Labour Inspection, reference stations
 SILAM_URL = "https://thredds.silam.fmi.fi/thredds/ncss/grid/silam_europe_v6_1_1/silam_europe_v6_1_1_best.ncd"
+SILAM_GLOBAL_URL = "https://thredds.silam.fmi.fi/thredds/ncss/grid/silam_glob_v6_1_sfc/silam_glob_v6_1_sfc_best.ncd"
 ROSHYDROMET_URL = "https://meteoinfo.ru/hmc-output/cap/cap-feed/ru/atom.xml"  # in the WMO register of alerting authorities
 TRANSLATE_URL = "https://api.mymemory.translated.net/get"  # keyless, 5000 characters a day
 KKTC_URL = "http://kktcmeteor.org/"  # no HTTPS there
@@ -784,12 +785,25 @@ SILAM = {"cnc_PM2_5": ("pm2_5", 1e9), "cnc_PM10": ("pm10", 1e9),  # kg/m3 -> mic
          "cnc_NO2_gas": ("nitrogen_dioxide", 46.0e6), "cnc_O3_gas": ("ozone", 48.0e6), "cnc_SO2_gas": ("sulphur_dioxide", 64.0e6)}  # mole/m3
 
 
+# the global run (0.2 degrees) has the surface only; gases and dust per mole of air, 0.02405 m3 at 20 degrees as in the EU rules
+SILAM_GLOBAL = {"cnc_PM2_5": ("pm2_5", 1e9), "cnc_PM10": ("pm10", 1e9), "vmr_dust": ("dust", 1e9 / 0.02405),
+                "vmr_NO2_gas": ("nitrogen_dioxide", 46.0e6 / 0.02405), "vmr_O3_gas": ("ozone", 48.0e6 / 0.02405),
+                "vmr_SO2_gas": ("sulphur_dioxide", 64.0e6 / 0.02405)}
+
+
+def in_europe(place):
+    """Within the European grids of both CAMS (30-72 N, 25 W - 45 E) and SILAM."""
+    return 30 < place["latitude"] < 72 and -25 < place["longitude"] < 45
+
+
 def silam_url(place, now):
     """The lowest layer (its middle is at 12.5 m) from the last local midnight, whatever the zone, for four days."""
     start = datetime.fromtimestamp(now, timezone.utc).replace(minute=0, second=0, microsecond=0)
     day = "%Y-%m-%dT%H:%M:%SZ"
-    return SILAM_URL + "?" + urllib.parse.urlencode([*(("var", v) for v in SILAM),
-        ("latitude", place["latitude"]), ("longitude", place["longitude"]), ("vertCoord", 12.5), ("accept", "csv"),
+    europe = in_europe(place)
+    return (SILAM_URL if europe else SILAM_GLOBAL_URL) + "?" + urllib.parse.urlencode([
+        *(("var", v) for v in (SILAM if europe else SILAM_GLOBAL)), *([("vertCoord", 12.5)] if europe else []),
+        ("latitude", place["latitude"]), ("longitude", place["longitude"]), ("accept", "csv"),
         ("time_start", (start - timedelta(hours=24)).strftime(day)), ("time_end", (start + timedelta(hours=84)).strftime(day))])
 
 
@@ -799,10 +813,12 @@ def read_silam(text):
     for row in csv.DictReader(io.StringIO(text)):
         values = {}
         for column, value in row.items():
-            name, factor = SILAM.get((column or "").split("[")[0], (None, 0))
+            name, factor = {**SILAM_GLOBAL, **SILAM}.get((column or "").split("[")[0], (None, 0))
             value = number(value)
             if name and value is not None and value > -1:  # the fill value is -1e15
                 values[name] = values.get(name, 0.0) + max(0.0, value * factor)
+        if any((c or "").startswith("vmr_dust") for c in row) and {"dust", "pm10"} <= values.keys():
+            values["dust"] = min(values["dust"], values["pm10"])  # the global dust has particles coarser than 10 micrometres too
         if values:
             out.append((parse_time(row["time"]), values))
     if not out:
@@ -856,6 +872,19 @@ def read_roshydromet(document, level):
             "expires": parse_time(info.findtext(CAP + "expires"))}
 
 
+def prolonged(warnings):
+    """The service renews a warning daily by a new document: the same words with overlapping periods are one warning."""
+    out = []
+    for w in sorted(warnings, key=lambda w: w["onset"] or 0):
+        same = next((o for o in out if all(o[k] == w[k] for k in o if k not in ("onset", "expires"))
+                     and (o["expires"] is None or (w["onset"] or 0) <= o["expires"])), None)
+        if same is None:
+            out.append(dict(w))
+        else:
+            same["expires"] = None if None in (same["expires"], w["expires"]) else max(same["expires"], w["expires"])
+    return out
+
+
 class RoshydrometArea:
     """Warnings of one area; a document never changes, so each is read once."""
 
@@ -866,7 +895,7 @@ class RoshydrometArea:
         links = roshydromet_links(ROSHYDROMET.get(), self.area)
         self.documents = {link: self.documents.get(link) or http_get(link, FEED_ACCEPT) for link, _ in links}
         found = [read_roshydromet(self.documents[link], level) for link, level in links]
-        return translated([w for i, w in enumerate(found) if w and w not in found[:i]], "ru")
+        return translated(prolonged([w for w in found if w]), "ru")
 
 
 class SharedPage:
@@ -1027,7 +1056,8 @@ def sources(place=HOME, warnings=True):
     out = {"forecast": (lambda: json.loads(http_get(forecast_url(place))), build_forecast)}
     if AIR_QUALITY:
         out["air_quality"] = (lambda: json.loads(http_get(air_quality_url(place))), build_air_quality)
-        out["air_global"] = (lambda: json.loads(http_get(air_quality_url(place, "cams_global"))), no_metrics)
+        if in_europe(place):  # elsewhere air_quality is the global model itself
+            out["air_global"] = (lambda: json.loads(http_get(air_quality_url(place, "cams_global"))), no_metrics)
         out["air_silam"] = (lambda: read_silam(http_get(silam_url(place, time.time()), "text/csv, text/plain", 60)), no_metrics)
     if place["sea"]:
         out["marine"] = (lambda: json.loads(http_get(marine_url(place))), no_metrics)
@@ -1153,7 +1183,7 @@ class Poller:
 
     def build_api(self, now):
         with self.lock:
-            snapshot = [(s.name, s.data if s.fresh(now) else None, s.ok, s.success_at) for s in self.sources]
+            snapshot = [(s.name, s.data if s.fresh(now) else None, s.ok or not s.errors, s.success_at) for s in self.sources]  # not asked yet is not broken
             temperatures = dict(self.temperatures)
         # a source without fresh data stays null: "no data" must not look like "no warnings"
         out = {"api": 1, "generated_at": round(now),
@@ -1216,7 +1246,9 @@ class Places:
                 self.pollers[place["id"]] = make(place)
         # Northern warnings are about the whole island too: every place gets them, the reader picks the services
         self.north = make_north(main.clock) if any(p.place.get("kktc_station") for p in self.pollers.values()) else None
-        self.listing = [{k: p.place[k] for k in ("id", "name", "region", "air_station")} for p in self.pollers.values()]
+        self.listing = [{**{k: p.place[k] for k in ("id", "name", "region", "air_station", "sea")},
+                         "air_models": ["europe", "silam", "global"] if in_europe(p.place) else ["silam", "global"]}
+                        for p in self.pollers.values()]
         self.past_locks = {id(p): threading.Lock() for p in [main, *self.pollers.values()]}
 
     def known(self, place_id):

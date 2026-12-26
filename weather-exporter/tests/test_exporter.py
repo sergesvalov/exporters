@@ -527,6 +527,29 @@ class RussiaTest(unittest.TestCase):
         doc = json.loads(places.document("ru-moscow"))
         self.assertEqual((doc["warnings"], doc["warning_sources"], doc["location"]["timezone"]), ([fog], {"roshydromet": True}, "Europe/Moscow"))
 
+    def test_prolonged_warnings(self):
+        def w(onset, expires, text="ice"):
+            return {"area": "Tomsk", "level": "yellow", "type": "other", "onset": onset, "expires": expires, "text": text}
+        self.assertEqual(wx.prolonged([w(5, 20), w(1, 10), w(10, 12, "drifts"), w(20, 30), w(40, 50)]),
+                         [w(1, 30), w(10, 12, "drifts"), w(40, 50)])
+        self.assertEqual(wx.prolonged([w(1, None), w(5, 9)]), [w(1, None)])
+
+    def test_place_outside_the_european_grids(self):
+        raw = {"id": "ru-tomsk", "latitude": 56.484, "longitude": 84.948, "timezone": "Asia/Tomsk"}
+        place = wx.place_info(raw)
+        self.assertEqual(set(wx.sources(place, warnings=False)), {"forecast", "air_quality", "air_silam"})
+        url = wx.silam_url(place, NOW)
+        self.assertTrue(url.startswith(wx.SILAM_GLOBAL_URL) and "var=vmr_O3_gas" in url and "vertCoord" not in url, url)
+        row = wx.read_silam('time,cnc_PM2_5[unit="kg/m3"],cnc_PM10[unit="kg/m3"],vmr_dust[unit="kg/mole"],vmr_NO2_gas[unit="mole/mole"],vmr_O3_gas[unit="mole/mole"]\n'
+                            "2026-12-25T05:00:00Z,9.5E-9,1.2E-8,1.0E-9,5.0E-9,1.8E-8\n")[0][1]
+        self.assertEqual({k: round(v, 1) for k, v in row.items()}, {"pm2_5": 9.5, "pm10": 12.0, "dust": 12.0, "nitrogen_dioxide": 9.6, "ozone": 35.9})
+        poller = wx.Poller({"forecast": (lambda: FORECAST, wx.build_forecast), "air_silam": (lambda: None, wx.no_metrics)}, lambda: float(NOW), place)
+        poller.poll(poller.sources[0])
+        loading = json.loads(poller.build_api(float(NOW)))
+        self.assertEqual(loading["sources"]["air_silam"], {"ok": True, "updated": None}, "not asked yet is not broken")
+        listing = {p["id"]: p["air_models"] for p in wx.Places(wx.Poller({}, lambda: 0.0, wx.HOME), [raw]).listing}
+        self.assertEqual(listing["ru-tomsk"], ["silam", "global"])
+
     def test_silam(self):
         names = list(wx.SILAM)
         head = "time,station,latitude[unit=\"degrees_north\"]," + ",".join(f'{n}[unit="x"]' for n in names)
