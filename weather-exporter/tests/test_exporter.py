@@ -638,5 +638,30 @@ class HttpTest(unittest.TestCase):
         self.assertEqual([wx.optional(v) for v in ("off", "None", "-", "LCPH", "")], ["", "", "", "LCPH", ""])
 
 
+class StationsTest(unittest.TestCase):
+    TEXT = ("27612,2026,12,26,06,00,AAXX 26061 27612 11359 80000 11032 21042 30092 40284 57004 60002 333 21036 43005==\n"
+            "27612,2026,12,26,09,00,AAXX 26091 27612 41358 82203 11022 21038 30096 49988 52004 333 10111==\n"
+            "27606,2026,12,26,09,00,NIL=\n")
+
+    def test_synop(self):
+        found = wx.read_synop(self.TEXT)
+        self.assertEqual(list(found), ["27612"])
+        s = found["27612"]
+        self.assertEqual((s["temperature"], s["pressure"], s["wind_speed"]), (-2.2, 998.8, 3))
+        self.assertEqual(s["time"], datetime(2026, 12, 26, 9, tzinfo=timezone.utc).timestamp())
+
+    def test_document_lists_stations_of_the_country(self):
+        stations = [{"id": "LCPH", "name": "Пафос", "latitude": 34.7, "longitude": 32.5},
+                    {"id": "LCLK", "name": "далеко", "latitude": 34.87, "longitude": 33.62},
+                    {"id": "UUWW", "name": "другая страна", "latitude": 34.7, "longitude": 32.4, "country": "ru"}]
+        main = wx.Poller({"forecast": (lambda: FORECAST, wx.build_forecast)}, clock=lambda: NOW)
+        main.poll_due()
+        reports = [dict(METAR[0], icaoId=s["id"]) for s in stations]
+        with unittest.mock.patch.object(wx, "http_get", lambda *a, **k: json.dumps(reports)):
+            places = wx.Places(main, [{"id": "paphos", "name": "Пафос", "latitude": wx.LATITUDE, "longitude": wx.LONGITUDE}], stations=stations)
+            doc = json.loads(places.document("paphos"))
+        self.assertEqual([(s["id"], s["name"]) for s in doc["stations"]], [("LCPH", "Пафос")])
+        self.assertIsNotNone(doc["stations"][0]["temperature"])
+
 if __name__ == "__main__":
     unittest.main()

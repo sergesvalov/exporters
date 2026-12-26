@@ -66,6 +66,7 @@ All settings are environment variables. They can also come from a JSON file name
 | `METEOALARM_AREAS` | empty (all) | Areas of that country to keep, comma-separated, as in the feed's `cap:areaDesc`. |
 | `FORECAST_SECONDS`, `AIR_QUALITY_SECONDS`, `METAR_SECONDS`, `OFFICIAL_SECONDS`, `WARNINGS_SECONDS` | `900`, `3600`, `600`, `3600`, `900` | Poll interval of each source, seconds (minimum 60). |
 | `SEA` | `false` | The place is on the coast: adds `sea` to `/api/weather` (Open-Meteo Marine). In `PLACES` it is `sea: true`. |
+| `STATIONS` | empty | Weather stations for `/api/weather`, see [JSON for apps](#json-for-apps). |
 | `PLACES` | empty | Other places for `/api/weather`, see [JSON for apps](#json-for-apps). |
 | `REQUEST_TIMEOUT` | `20` | Request timeout, seconds. |
 
@@ -139,6 +140,10 @@ or `kktc`), and `warning_sources` says which services have fresh data.
 [Roshydromet](https://meteoinfo.ru/). For Georgia `georgia_station` is the station code of [air.gov.ge](https://air.gov.ge/) (`air_station` is then its name for the
 reader), and `warnings: "off"` turns the Cypriot warnings off: `warnings` is `null`, `warning_sources` is empty. `kktc_station` and `kktc_forecast` name a row in the station and three-day forecast tables of the
 [KKTC Meteoroloji Dairesi](http://kktcmeteor.org/). Then
+`STATIONS` (`stations`) lists instruments: `id` (an ICAO code, read as METAR, or a five-digit WMO number, read as SYNOP from
+ogimet.com), `name`, `latitude`, `longitude` and `country` (the two-letter prefix of place ids, empty for Cyprus). Every document
+then has `stations`: the latest measurements within 80 km of the place, so that the reader can pick the nearest one itself.
+
 `/api/weather?place=<id>` answers for that place and every document lists them all in `places`. Other
 places are fetched only when somebody asks, with the same poll intervals; they have no metrics.
 An unknown place is 404.

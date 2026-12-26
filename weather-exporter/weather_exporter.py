@@ -40,7 +40,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.9.0"
+__version__ = "1.10.0"
 
 
 def load_config(path):
@@ -110,18 +110,24 @@ INTERVALS = {  # seconds between polls of each source (minimum 60)
     "kktc_official": 3600,
     "kktc_warnings": 1800,
     "marine": 3600,
+    "stations_metar": 600,
+    "stations_synop": 3600,  # reported every three hours
 }
 API_CACHE_SECONDS = 30  # /api/weather is rebuilt at most this often, however many clients ask
 HISTORY_CACHE_SECONDS = 600  # /api/history asks the source at most this often per place
 HISTORY_DAYS = 7  # full days before today in /api/history
 PLACES = setting("PLACES", "places", [])  # other places of /api/weather, see README.md
 PLACES = json.loads(PLACES) if isinstance(PLACES, str) else PLACES
+STATIONS = setting("STATIONS", "stations", [])  # instruments around the places: the reader picks the nearest, see README.md
+STATIONS = json.loads(STATIONS) if isinstance(STATIONS, str) else STATIONS
+STATION_RADIUS = 80  # km from a place
 RETRY_SECONDS = 300  # after a failure, try again this soon (or at the normal interval, if sooner)
 
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 MARINE_URL = "https://marine-api.open-meteo.com/v1/marine"
 AIR_QUALITY_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
 METAR_URL = "https://aviationweather.gov/api/data/metar"
+SYNOP_URL = "https://www.ogimet.com/cgi-bin/getsynop"  # keyless; asks not to be polled often
 WMO_URL = "https://worldweather.wmo.int/en/json/{}_en.json"
 CYPRUS_AIR_URL = "https://www.airquality.dli.mlsi.gov.cy/"  # Department of Labour Inspection, reference stations
 GEORGIA_AIR_URL = "https://air.gov.ge/api/get_data_1hour/"  # National Environmental Agency, reference stations
@@ -572,6 +578,66 @@ def json_metar(data):
                       "weather_visibility_meters": "visibility"})
     info = next(labels for name, _, labels in v.items if name == "weather_metar_info")
     return {"station": {"service": "metar", "id": info["station"], "name": info["name"], **station}}
+
+
+def metar_stations(reports):
+    """station id -> its latest measurement."""
+    out = {}
+    for r in reports:
+        try:
+            s = json_metar([r])["station"]
+        except (StopIteration, ValueError):
+            continue
+        if s.get("time") and s["time"] > out.get(s["id"], {}).get("time", 0):
+            out[s["id"]] = s
+    return out
+
+
+def read_synop(text):
+    """station id -> measurement from the CSV of ogimet.com: station,year,month,day,hour,minute,report (FM-12 SYNOP)."""
+    out = {}
+    for line in text.splitlines():
+        row = line.split(",", 6)
+        if len(row) < 7 or not row[0].isdigit() or "AAXX" not in row[6]:
+            continue
+        groups = row[6].rstrip("=").split()
+        i = groups.index("AAXX")
+        at = datetime(*(int(v) for v in row[1:6]), tzinfo=timezone.utc).timestamp()
+        body = groups[i + 3:]  # after AAXX, YYGGi and the station number
+        found = {"service": "synop", "id": row[0], "time": at, "temperature": None, "wind_speed": None, "pressure": None}
+        if len(body) > 1 and re.fullmatch(r".\d{4}", body[1]):
+            found["wind_speed"] = round(int(body[1][3:]) * (1 if groups[i + 1][-1] in "01" else KNOT), 1)
+        for g in body[2:]:
+            if g == "333":  # section 3 repeats the numbers with another meaning
+                break
+            if re.fullmatch(r"1[01]\d{3}", g):
+                found["temperature"] = int(g[2:]) / 10 * (-1 if g[1] == "1" else 1)
+            elif re.fullmatch(r"4\d{4}", g):
+                found["pressure"] = int(g[1:]) / 10 + (1000 if g[1] == "0" else 0)
+        if found["temperature"] is not None and at > out.get(row[0], {}).get("time", 0):
+            out[row[0]] = found
+    return out
+
+
+def station_sources(stations, clock=time.time):
+    """All stations of one network in one request."""
+    metar = [s["id"] for s in stations if not s["id"].isdigit()]
+    synop = [s["id"] for s in stations if s["id"].isdigit()]
+    out = {}
+    if metar:
+        out["stations_metar"] = (lambda: metar_stations(json.loads(http_get(METAR_URL + "?" + urllib.parse.urlencode(
+            {"ids": ",".join(metar), "format": "json"})) or "[]")), no_metrics)
+    if synop:
+        def ask():
+            begin = time.strftime("%Y%m%d%H00", time.gmtime(clock() - 7 * 3600))
+            return read_synop("\n".join(http_get(SYNOP_URL + "?" + urllib.parse.urlencode({"block": s, "begin": begin}), "text/plain, */*") for s in synop))
+        out["stations_synop"] = (ask, no_metrics)
+    return out
+
+
+def kilometres(a, b):
+    east = (a["longitude"] - b["longitude"]) * math.cos(math.radians(a["latitude"]))
+    return math.hypot(a["latitude"] - b["latitude"], east) * 111.2
 
 
 def json_official(data, now):
@@ -1269,10 +1335,16 @@ class Poller:
         return status.render() + merged.render(), self.healthy()
 
 
+def country_of(place_id):
+    """The prefix of two letters: ru-moscow -> ru; without one it is Cyprus."""
+    head, dash, _ = place_id.partition("-")
+    return head if dash and len(head) == 2 else ""
+
+
 class Places:
     """The JSON documents of all places. The main one is polled on schedule, the others on demand."""
 
-    def __init__(self, main, configured=None, make=None, make_north=None, fetch_past=fetch_history):
+    def __init__(self, main, configured=None, make=None, make_north=None, fetch_past=fetch_history, stations=None):
         self.main, self.pollers = main, {}
         self.fetch_past, self.past = fetch_past, {}
         make = make or (lambda place: Poller(sources(place, warnings=False), main.clock, place))
@@ -1288,6 +1360,8 @@ class Places:
                 self.pollers[place["id"]] = make(place)
         # Northern warnings are about the whole island too: every place gets them, the reader picks the services
         self.north = make_north(main.clock) if any(p.place.get("kktc_station") for p in self.pollers.values()) else None
+        self.stations = STATIONS if stations is None else stations
+        self.instruments = Poller(station_sources(self.stations, main.clock), main.clock) if self.stations else None
         self.listing = [{**{k: p.place[k] for k in ("id", "name", "region", "air_station", "sea")},
                          "air_models": ["europe", "silam", "global"] if in_europe(p.place) else ["silam", "global"]}
                         for p in self.pollers.values()]
@@ -1305,6 +1379,7 @@ class Places:
             return body
         doc = json.loads(body)
         doc["places"] = self.listing
+        doc["stations"] = self.around(poller.place)
         if poller.place.get("roshydromet_area"):  # the Cypriot services do not concern it
             own, now = poller.fresh("roshydromet"), self.main.clock()
             doc["warning_sources"] = {"roshydromet": own is not None}
@@ -1324,6 +1399,15 @@ class Places:
         found = [w for w in known.values() if w is not None]
         doc["warnings"] = sum(found, []) if found else None
         return json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
+
+    def around(self, place):
+        """The latest measurements of the stations near a place, of its own country only."""
+        if not self.instruments:
+            return []
+        self.instruments.refresh(wait=3)
+        found = {**(self.instruments.fresh("stations_metar") or {}), **(self.instruments.fresh("stations_synop") or {})}
+        return [{**found[s["id"]], **{k: s[k] for k in ("name", "latitude", "longitude")}} for s in self.stations
+                if s["id"] in found and s.get("country", "") == country_of(place["id"]) and kilometres(place, s) < STATION_RADIUS]
 
     def history(self, place_id=""):
         """The last days of a place by the hour, or None when the source does not answer."""
