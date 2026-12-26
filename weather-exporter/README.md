@@ -142,7 +142,8 @@ reader), and `warnings: "off"` turns the Cypriot warnings off: `warnings` is `nu
 [KKTC Meteoroloji Dairesi](http://kktcmeteor.org/). Then
 `STATIONS` (`stations`) lists instruments: `id` (an ICAO code, read as METAR, or a five-digit WMO number, read as SYNOP from
 ogimet.com), `name`, `latitude`, `longitude` and `country` (the two-letter prefix of place ids, empty for Cyprus). Every document
-then has `stations`: the latest measurements within 80 km of the place, so that the reader can pick the nearest one itself.
+then has `stations`: the latest temperature of each of them, `near: true` within 80 km of the place in the same country. The reader
+picks the nearest one itself, so nobody's location has to be sent here.
 
 `/api/weather?place=<id>` answers for that place and every document lists them all in `places`. Other
 places are fetched only when somebody asks, with the same poll intervals; they have no metrics.

@@ -650,7 +650,14 @@ class StationsTest(unittest.TestCase):
         self.assertEqual((s["temperature"], s["pressure"], s["wind_speed"]), (-2.2, 998.8, 3))
         self.assertEqual(s["time"], datetime(2026, 12, 26, 9, tzinfo=timezone.utc).timestamp())
 
-    def test_document_lists_stations_of_the_country(self):
+    def test_one_request_for_a_block(self):
+        asked = []
+        with unittest.mock.patch.object(wx, "http_get", lambda url, *a: asked.append(url) or self.TEXT):
+            ask, _ = wx.station_sources([{"id": "27612"}, {"id": "27627"}, {"id": "37545"}])["stations_synop"]
+            self.assertEqual(list(ask()), ["27612"])
+        self.assertEqual([u.split("block=")[1][:3] for u in asked], ["276", "375"])
+
+    def test_document_marks_stations_near_the_place(self):
         stations = [{"id": "LCPH", "name": "Пафос", "latitude": 34.7, "longitude": 32.5},
                     {"id": "LCLK", "name": "далеко", "latitude": 34.87, "longitude": 33.62},
                     {"id": "UUWW", "name": "другая страна", "latitude": 34.7, "longitude": 32.4, "country": "ru"}]
@@ -660,7 +667,7 @@ class StationsTest(unittest.TestCase):
         with unittest.mock.patch.object(wx, "http_get", lambda *a, **k: json.dumps(reports)):
             places = wx.Places(main, [{"id": "paphos", "name": "Пафос", "latitude": wx.LATITUDE, "longitude": wx.LONGITUDE}], stations=stations)
             doc = json.loads(places.document("paphos"))
-        self.assertEqual([(s["id"], s["name"]) for s in doc["stations"]], [("LCPH", "Пафос")])
+        self.assertEqual([(s["id"], s["near"]) for s in doc["stations"]], [("LCPH", True), ("LCLK", False), ("UUWW", False)])
         self.assertIsNotNone(doc["stations"][0]["temperature"])
 
 if __name__ == "__main__":

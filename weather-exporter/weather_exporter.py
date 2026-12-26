@@ -40,7 +40,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.10.0"
+__version__ = "1.10.1"
 
 
 def load_config(path):
@@ -622,15 +622,18 @@ def read_synop(text):
 def station_sources(stations, clock=time.time):
     """All stations of one network in one request."""
     metar = [s["id"] for s in stations if not s["id"].isdigit()]
-    synop = [s["id"] for s in stations if s["id"].isdigit()]
+    synop = sorted({s["id"][:3] for s in stations if s["id"].isdigit()})  # a whole block of numbers is one small answer
     out = {}
     if metar:
         out["stations_metar"] = (lambda: metar_stations(json.loads(http_get(METAR_URL + "?" + urllib.parse.urlencode(
             {"ids": ",".join(metar), "format": "json"})) or "[]")), no_metrics)
     if synop:
+        wanted = {s["id"] for s in stations}
+
         def ask():
             begin = time.strftime("%Y%m%d%H00", time.gmtime(clock() - 7 * 3600))
-            return read_synop("\n".join(http_get(SYNOP_URL + "?" + urllib.parse.urlencode({"block": s, "begin": begin}), "text/plain, */*") for s in synop))
+            found = read_synop("\n".join(http_get(SYNOP_URL + "?" + urllib.parse.urlencode({"block": s, "begin": begin}), "text/plain, */*") for s in synop))
+            return {k: v for k, v in found.items() if k in wanted}
         out["stations_synop"] = (ask, no_metrics)
     return out
 
@@ -1401,13 +1404,14 @@ class Places:
         return json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
 
     def around(self, place):
-        """The latest measurements of the stations near a place, of its own country only."""
+        """The latest temperature of every station; `near` marks those within reach of the place, in its own country."""
         if not self.instruments:
             return []
         self.instruments.refresh(wait=3)
         found = {**(self.instruments.fresh("stations_metar") or {}), **(self.instruments.fresh("stations_synop") or {})}
-        return [{**found[s["id"]], **{k: s[k] for k in ("name", "latitude", "longitude")}} for s in self.stations
-                if s["id"] in found and s.get("country", "") == country_of(place["id"]) and kilometres(place, s) < STATION_RADIUS]
+        return [{**{k: found[s["id"]][k] for k in ("service", "id", "time", "temperature")}, **{k: s[k] for k in ("name", "latitude", "longitude")},
+                 "near": s.get("country", "") == country_of(place["id"]) and kilometres(place, s) < STATION_RADIUS}
+                for s in self.stations if s["id"] in found]
 
     def history(self, place_id=""):
         """The last days of a place by the hour, or None when the source does not answer."""
