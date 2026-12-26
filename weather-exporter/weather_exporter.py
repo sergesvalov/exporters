@@ -40,7 +40,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.10.1"
+__version__ = "1.10.2"
 
 
 def load_config(path):
@@ -1365,7 +1365,7 @@ class Places:
         self.north = make_north(main.clock) if any(p.place.get("kktc_station") for p in self.pollers.values()) else None
         self.stations = STATIONS if stations is None else stations
         self.instruments = Poller(station_sources(self.stations, main.clock), main.clock) if self.stations else None
-        self.listing = [{**{k: p.place[k] for k in ("id", "name", "region", "air_station", "sea")},
+        self.listing = [{**{k: p.place[k] for k in ("id", "name", "region", "timezone", "air_station", "sea")},
                          "air_models": ["europe", "silam", "global"] if in_europe(p.place) else ["silam", "global"]}
                         for p in self.pollers.values()]
         self.past_locks = {id(p): threading.Lock() for p in [main, *self.pollers.values()]}

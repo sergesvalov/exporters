@@ -572,6 +572,7 @@ class RussiaTest(unittest.TestCase):
         loading = json.loads(poller.build_api(float(NOW)))
         self.assertEqual(loading["sources"]["air_silam"], {"ok": True, "updated": None}, "not asked yet is not broken")
         listing = {p["id"]: p["air_models"] for p in wx.Places(wx.Poller({}, lambda: 0.0, wx.HOME), [raw]).listing}
+        self.assertTrue(all(p["timezone"] for p in wx.Places(wx.Poller({}, lambda: 0.0, wx.HOME), [raw]).listing), "clocks of another city")
         self.assertEqual(listing["ru-tomsk"], ["silam", "global"])
 
     def test_silam(self):
