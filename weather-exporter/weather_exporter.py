@@ -26,6 +26,7 @@ environment wins.
 """
 import csv
 import io
+import gzip
 import html
 import json
 import math
@@ -40,7 +41,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.11.0"
+__version__ = "1.11.1"
 
 
 def load_config(path):
@@ -1157,9 +1158,10 @@ def json_part(name, data, now, offset=0):
 # --- Sources ----------------------------------------------------------------------------------
 def http_get(url, accept="application/json", timeout=None, encoding="utf-8"):
     req = urllib.request.Request(url, headers={"User-Agent": f"weather-exporter/{__version__} (+https://github.com/sergesvalov/exporters)",
-                                               "Accept": accept})
+                                               "Accept": accept, "Accept-Encoding": "gzip"})
     with urllib.request.urlopen(req, timeout=timeout or REQUEST_TIMEOUT) as resp:
-        return resp.read().decode(encoding)
+        body = resp.read()
+        return (gzip.decompress(body) if resp.headers.get("Content-Encoding") == "gzip" else body).decode(encoding)
 
 
 def forecast_url(place=HOME):

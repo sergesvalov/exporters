@@ -1,3 +1,4 @@
+import gzip
 import json
 import os
 import sys
@@ -687,6 +688,16 @@ class HttpTest(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_answers_may_be_packed(self):
+        text = "\u05d7\u05d9\u05e4\u05d4"
+        for packed in (False, True):
+            body = text.encode("iso-8859-8")
+            answer = unittest.mock.MagicMock(headers={"Content-Encoding": "gzip"} if packed else {})
+            answer.__enter__.return_value = answer
+            answer.read.return_value = gzip.compress(body) if packed else body
+            with unittest.mock.patch.object(wx.urllib.request, "urlopen", return_value=answer):
+                self.assertEqual(wx.http_get("https://example.org/", encoding="iso-8859-8"), text)
 
     def test_warnings_request_accepts_any_type(self):
         seen = []
