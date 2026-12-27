@@ -53,7 +53,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
-__version__ = "1.18.0"
+__version__ = "1.19.0"
 
 
 def load_config(path):
@@ -1532,10 +1532,14 @@ RADAR_QUIET_SECONDS = 900  # without rain around one picture in this time is eno
 RADAR_RETRIES = (45, 60, 90, 120, 180)  # seconds: a picture is announced before its file is in place
 RADAR_LATE = 3600  # an older picture says nothing about now
 RADAR_AHEAD = 90  # minutes
+RADAR_AIM = (3, 0.2)  # km around the point where rain counts, and how much more for every km it still has to go
+RADAR_TURN = 45  # degrees: a motion seen in the pictures that differs more from the wind aloft is a mistake
+RADAR_WIND_SECONDS = 3 * 3600
+RADAR_WIND_LEVEL = 700  # hPa, about 3 km: this wind carries the showers
 RADAR_FASTEST = 110  # km/h
 RADAR_ALIKE = 0.35  # share of the rain that must be found again in the next picture
 RADAR_KEEP_DAYS = 120
-RADAR_PROMISE = 60  # minutes: a warning is given when the rain is nearer than this
+RADAR_PROMISE = 45  # minutes from the picture, half an hour from the moment it is read: a warning is given when the rain is nearer than this
 RADAR_NEAR = 30  # km: the cautious rule also counts rain this near, wherever it goes
 RADAR_GRACE = 30  # minutes: the airport reports only twice an hour
 
@@ -1745,6 +1749,27 @@ def radar_place(radar, point):
     return (RADAR_REACH - y) / RADAR_CELL, (x + RADAR_REACH) / RADAR_CELL
 
 
+def radar_wind_url():
+    return FORECAST_URL + "?" + urllib.parse.urlencode({"latitude": 35.0, "longitude": 33.0, "timezone": "GMT", "timeformat": "unixtime", "forecast_days": 2, "wind_speed_unit": "kmh",
+                                                        "hourly": f"wind_speed_{RADAR_WIND_LEVEL}hPa,wind_direction_{RADAR_WIND_LEVEL}hPa"})
+
+
+def read_radar_wind(text):
+    """[(time, km/h to the east, km/h to the north)] by the hour."""
+    h = json.loads(text)["hourly"]
+    return [(t, -v * math.sin(math.radians(d)), -v * math.cos(math.radians(d)))
+            for t, v, d in zip(h["time"], h[f"wind_speed_{RADAR_WIND_LEVEL}hPa"], h[f"wind_direction_{RADAR_WIND_LEVEL}hPa"]) if v is not None and d is not None]
+
+
+def steering(seen, wind):
+    """The motion to reckon with: of the pictures while it agrees with the wind aloft, otherwise the wind; None = neither is known."""
+    if not seen or not wind:
+        return seen or wind
+    turn = abs((math.degrees(math.atan2(*seen) - math.atan2(*wind)) + 180) % 360 - 180)
+    fast, slow = max(math.hypot(*seen), math.hypot(*wind)), min(math.hypot(*seen), math.hypot(*wind))
+    return seen if fast < 15 or turn <= RADAR_TURN and fast <= 2 * slow + 15 else wind
+
+
 def rain_arrival(grid, motion, where):
     """(strongest echo over the point now, minutes until the rain is there: 0 = already, None = not expected, km to the nearest rain or None)."""
     def around(row, col):
@@ -1755,10 +1780,13 @@ def rain_arrival(grid, motion, where):
     # three wet cells together, not a speck
     near = sorted(math.hypot(r + 0.5 - where[0], c + 0.5 - where[1]) * RADAR_CELL for r, c in wet_cells(grid))[2:3]
     near = round(near[0]) if near else None
-    for minutes in range(0, RADAR_AHEAD + 1 if motion else 1, 5):
-        east, north = motion or (0, 0)
-        # what will be here in `minutes` is now that far upwind
-        if sum(v >= RADAR_WET for v in around(where[0] + north * minutes / 60 / RADAR_CELL, where[1] - east * minutes / 60 / RADAR_CELL)) >= 3:
+    wet = wet_cells(grid)
+    for minutes in range(0, RADAR_AHEAD + 1 if motion else 1, 3):
+        east, north = (v * minutes / 60 for v in motion or (0, 0))
+        # what will be here in `minutes` is now that far upwind; the further, the less exactly
+        row, col, reach = where[0] + north / RADAR_CELL, where[1] - east / RADAR_CELL, (RADAR_AIM[0] + RADAR_AIM[1] * math.hypot(east, north)) / RADAR_CELL
+        around_it = range(int(-reach) - 1, int(reach) + 2)
+        if sum((int(row) + r, int(col) + c) in wet for r in around_it for c in around_it if math.hypot(int(row) + r + 0.5 - row, int(col) + c + 0.5 - col) <= reach) >= 2:
             return now, minutes, near
     return now, None, near
 
@@ -1825,9 +1853,10 @@ def radar_news(host, clock=time.time, silence=2700):
 class Radar:
     """Follows the rain over Cyprus. Nothing is told to anybody yet: the expectations are kept in DATA_DIR and compared with the airports."""
 
-    def __init__(self, points, clock=time.time, open_file=RemoteFile):
+    def __init__(self, points, clock=time.time, open_file=RemoteFile, ask_wind=lambda: http_get(radar_wind_url())):
         self.clock, self.open_file, self.lock, self.samples = clock, open_file, threading.Lock(), None
         self.last, self.frames, self.state, self.errors = {}, {r: [] for r in RADARS}, {}, {r: 0 for r in RADARS}
+        self.ask_wind, self.wind, self.wind_at = ask_wind, [], -math.inf
         self.waiting = {}  # name of a file -> [when to ask, attempts made]
         self.points = {r: {} for r in RADARS}
         for p in points:
@@ -1875,20 +1904,35 @@ class Radar:
     def add(self, radar, at, grid):
         kept = [f for f in self.frames[radar] if at - f[0] <= 2400]
         older = [f for f in kept if at - f[0] >= 480]
-        before = min(older, key=lambda f: abs(at - f[0] - 1200), default=None)  # twenty minutes show the motion best
-        motion = rain_motion(before[1], grid, at - before[0]) if before else None
+        # the picture before: in twenty minutes a shower changes beyond recognition
+        seen = next((m for f in reversed(older) if (m := rain_motion(f[1], grid, at - f[0]))), None)
+        wind = self.wind_aloft(at)
+        motion = steering(seen, wind)
         points = {p: rain_arrival(grid, motion, where) for p, where in self.points[radar].items()}
         with self.lock:
             self.frames[radar] = [*kept, (at, grid)]
-            self.state[radar] = {"time": int(at), "wet_cells": len(wet_cells(grid)), "motion": motion,
+            self.state[radar] = {"time": int(at), "wet_cells": len(wet_cells(grid)), "motion": motion, "seen": seen, "wind": wind,
                                  "points": {p: {"dbz": d, "minutes": m, "nearest_km": k} for p, (d, m, k) in points.items()}}
         day = os.path.join(DATA_DIR, "radar", radar, time.strftime("%Y-%m-%d", time.gmtime(at)))
         os.makedirs(os.path.dirname(day), exist_ok=True)
         # the pictures are kept too: another way of reckoning can be tried on them
-        for ending, row in ((".points.jsonl.gz", [int(at), motion, points]), (".grids.jsonl.gz", [int(at), base64.b64encode(zlib.compress(grid, 9)).decode()])):
+        for ending, row in ((".points.jsonl.gz", [int(at), motion, points, seen, wind]), (".grids.jsonl.gz", [int(at), base64.b64encode(zlib.compress(grid, 9)).decode()])):
             with gzip.open(day + ending, "at", encoding="utf-8") as f:
                 f.write(json.dumps(row, separators=(",", ":")) + "\n")
         self.forget(radar)
+
+    def wind_aloft(self, at):
+        """(km/h to the east, km/h to the north) of the hour, None when it is not known."""
+        now = self.clock()
+        if now - self.wind_at > RADAR_WIND_SECONDS:
+            self.wind_at = now
+            try:
+                self.wind = read_radar_wind(self.ask_wind())
+            except (OSError, ValueError, KeyError) as e:
+                log(f"radar wind: {type(e).__name__}: {e}")
+                self.wind_at = now - RADAR_WIND_SECONDS + RETRY_SECONDS
+        near = min(self.wind, key=lambda w: abs(w[0] - at), default=None)
+        return (round(near[1], 1), round(near[2], 1)) if near and abs(near[0] - at) <= 5400 else None
 
     def forget(self, radar):
         folder, first = os.path.join(DATA_DIR, "radar", radar), time.strftime("%Y-%m-%d", time.gmtime(self.clock() - RADAR_KEEP_DAYS * DAY))
@@ -1916,7 +1960,7 @@ class Radar:
                 kept = read_kept(f"stations/{point}.json.gz")
                 if kept and rows:
                     seen = [(int(datetime.strptime(t, "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).timestamp()), rained(w)) for t, (_, w) in sorted(kept["metar"].items())]
-                    expected = [(at, *points[point]) for at, _, points in rows if point in points]
+                    expected = [(at, *points[point]) for at, _, points, *_ in rows if point in points]
                     out[point] = {"moving_here": radar_score([(at, m) for at, _, m, _ in expected], seen),
                                   "or_near": radar_score([(at, RADAR_PROMISE if m is None and k is not None and k <= RADAR_NEAR else m) for at, _, m, k in expected], seen)}
         return out

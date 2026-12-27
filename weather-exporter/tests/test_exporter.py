@@ -1073,6 +1073,9 @@ class StationsTest(unittest.TestCase):
         self.assertIsNotNone(doc["stations"][0]["temperature"])
 
 
+NO_WIND = '{"hourly": {"time": [], "wind_speed_700hPa": [], "wind_direction_700hPa": []}}'
+
+
 class RadarTest(unittest.TestCase):
     """sample_radar.json.gz: the parts of a real file (Nata, 2026-12-27 17:32 UTC, a storm over the airport of Paphos) that the exporter reads, in steps of 3 dB."""
     LCPH = {"id": "LCPH", "latitude": 34.715, "longitude": 32.479}
@@ -1115,7 +1118,7 @@ class RadarTest(unittest.TestCase):
         self.assertIsNone(wx.rain_motion(self.grid(60, 20, size=3), after, 1200), "too little to follow")
         dbz, minutes, near = wx.rain_arrival(after, motion, (54.5, 45.5))
         self.assertEqual(dbz, 0)
-        self.assertTrue(35 <= minutes <= 60, minutes)
+        self.assertTrue(20 <= minutes <= 45, minutes)
         self.assertTrue(20 <= near <= 32, near)
         self.assertIsNone(wx.rain_arrival(after, motion, (90, 45))[1], "it passes by")
         self.assertIsNone(wx.rain_arrival(bytes(wx.RADAR_SIDE ** 2), None, (60, 60))[2])
@@ -1128,7 +1131,7 @@ class RadarTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.object(wx, "DATA_DIR", folder), \
                 unittest.mock.patch.object(wx, "read_radar", lambda read, samples: grids.pop(0)):
-            radar = wx.Radar([self.LCPH, self.LCLK], lambda: now[0], lambda url: None)
+            radar = wx.Radar([self.LCPH, self.LCLK], lambda: now[0], lambda url: None, lambda: NO_WIND)
             self.assertEqual([list(radar.points[r]) for r in ("PFO", "LCA")], [["LCPH"], ["LCLK"]], "every point has its nearest radar")
             self.assertFalse(radar.take(name(NOW - 7200)), "too old")
             self.assertTrue(radar.take(name(NOW - 1200)))
@@ -1146,10 +1149,33 @@ class RadarTest(unittest.TestCase):
             radar.forget("PFO")
             self.assertEqual(list(radar.rows("PFO")), [])
 
+    def test_wind_aloft_leads_when_the_pictures_do_not(self):
+        text = json.dumps({"hourly": {"time": [NOW - 3600, NOW, NOW + 3600], "wind_speed_700hPa": [10, 40, None], "wind_direction_700hPa": [0, 270, 270]}})
+        (_, east, north) = wx.read_radar_wind(text)[1]
+        self.assertAlmostEqual(east, 40, msg="a west wind blows to the east")
+        self.assertAlmostEqual(north, 0)
+        self.assertEqual(wx.steering((36.0, 12.0), (40, 0)), (36.0, 12.0))
+        self.assertEqual(wx.steering((-36.0, 12.0), (40, 0)), (40, 0), "rain does not go against the wind")
+        self.assertEqual(wx.steering(None, (40, 0)), (40, 0))
+        self.assertIsNone(wx.steering(None, None))
+        asked = []
+
+        def fail():
+            asked.append(now[0])
+            raise OSError("no answer")
+        now = [NOW]
+        radar = wx.Radar([], lambda: now[0], ask_wind=lambda: text)
+        self.assertEqual(radar.wind_aloft(NOW), (40.0, 0.0))
+        self.assertIsNone(radar.wind_aloft(NOW + 9000), "another day")
+        radar = wx.Radar([], lambda: now[0], ask_wind=fail)
+        for now[0] in (NOW, NOW + 60, NOW + 400):
+            self.assertIsNone(radar.wind_aloft(NOW))
+        self.assertEqual(asked, [NOW, NOW + 400], "a failure is repeated soon, but not at every picture")
+
     def test_file_that_is_not_there_yet(self):
         now, asked = [NOW], []
         name = f"LONGRANGE_PFO_{time.strftime('%Y%m%d%H%M%S', time.gmtime(NOW - 200))}_00.h5"
-        radar = wx.Radar([self.LCPH], lambda: now[0])
+        radar = wx.Radar([self.LCPH], lambda: now[0], ask_wind=lambda: NO_WIND)
 
         def take(file):
             asked.append(now[0] - NOW)
@@ -1162,7 +1188,7 @@ class RadarTest(unittest.TestCase):
             self.assertEqual(radar.errors["PFO"], 0)
 
     def test_place(self):
-        radar = wx.Radar([self.LCPH], lambda: NOW)
+        radar = wx.Radar([self.LCPH], lambda: NOW, ask_wind=lambda: NO_WIND)
         self.assertIsNone(radar.place("LCPH"), "no picture yet")
         with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.object(wx, "DATA_DIR", folder):
             radar.add("PFO", NOW, self.grid(58, 26))
