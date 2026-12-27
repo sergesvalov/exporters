@@ -1263,5 +1263,25 @@ class RadarTest(unittest.TestCase):
             f(0, 50_000_000)
 
 
+
+class HugeAnswers(unittest.TestCase):
+    """A small answer may unpack into gigabytes: it is refused before it fills the memory."""
+
+    def read(self, body, packed=False):
+        class Answer(BytesIO):
+            headers = {"Content-Encoding": "gzip"} if packed else {}
+        with unittest.mock.patch.object(wx.urllib.request, "urlopen", return_value=Answer(body)), unittest.mock.patch.object(wx, "MAX_BODY", 1000):
+            return wx.http_read("http://source.test/", "*/*", None, "utf-8")
+
+    def test_usual_answers_are_read(self):
+        self.assertEqual(self.read(b"a" * 1000), "a" * 1000)
+        self.assertEqual(self.read(gzip.compress(b"a" * 1000), True), "a" * 1000)
+
+    def test_large_ones_are_refused(self):
+        for body, packed in ((b"a" * 1001, False), (gzip.compress(b"a" * 100000), True)):
+            with self.assertRaises(ValueError):
+                self.read(body, packed)
+
+
 if __name__ == "__main__":
     unittest.main()

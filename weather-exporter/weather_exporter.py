@@ -53,7 +53,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
-__version__ = "1.21.0"
+__version__ = "1.21.1"
 
 
 def load_config(path):
@@ -109,6 +109,7 @@ METEOALARM_COUNTRY = optional(setting("METEOALARM_COUNTRY", "meteoalarm_country"
 METEOALARM_AREAS = [a.lower() for a in as_list(setting("METEOALARM_AREAS", "meteoalarm_areas", []))]
 AIR_QUALITY = as_bool(setting("AIR_QUALITY", "air_quality", "true"))
 REQUEST_TIMEOUT = float(setting("REQUEST_TIMEOUT", "request_timeout", 20))
+MAX_BODY = 20 << 20  # bytes of one answer, unpacked: the whole exporter usually takes less than 100 MB
 INTERVALS = {  # seconds between polls of each source (minimum 60)
     "forecast": int(setting("FORECAST_SECONDS", "forecast_seconds", 900)),
     "air_quality": int(setting("AIR_QUALITY_SECONDS", "air_quality_seconds", 3600)),
@@ -1356,8 +1357,17 @@ def http_read(url, accept, timeout, encoding):
     req = urllib.request.Request(url, headers={"User-Agent": f"weather-exporter/{__version__} (+https://github.com/sergesvalov/exporters)",
                                                "Accept": accept, "Accept-Encoding": "gzip"})
     with urllib.request.urlopen(req, timeout=timeout or REQUEST_TIMEOUT) as resp:
-        body = resp.read()
-        return (gzip.decompress(body) if resp.headers.get("Content-Encoding") == "gzip" else body).decode(encoding)
+        body = short_enough(resp.read(MAX_BODY + 1))
+        if resp.headers.get("Content-Encoding") == "gzip":
+            body = short_enough(gzip.GzipFile(fileobj=io.BytesIO(body)).read(MAX_BODY + 1))
+        return body.decode(encoding)
+
+
+def short_enough(body):
+    """A broken source must not fill the memory of the server, also with a small answer that unpacks into a huge one."""
+    if len(body) > MAX_BODY:
+        raise ValueError(f"the answer is larger than {MAX_BODY >> 20} MB")
+    return body
 
 
 def forecast_url(place=HOME):
@@ -1678,7 +1688,11 @@ class Hdf5:
         chunks = self.leaves(tree, key)
         if len(chunks) != 1:
             raise ValueError("HDF5 data in several chunks")
-        return zlib.decompress(self.read(chunks[0], struct.unpack("<I", self.read(tree + 24, 4))[0]))
+        packed = zlib.decompressobj()
+        body = short_enough(packed.decompress(self.read(chunks[0], struct.unpack("<I", self.read(tree + 24, 4))[0]), MAX_BODY + 1))
+        if not packed.eof:
+            raise ValueError("the HDF5 data is cut short")
+        return body
 
 
 class RemoteFile:
