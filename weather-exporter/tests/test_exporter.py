@@ -773,6 +773,65 @@ class HttpTest(unittest.TestCase):
         self.assertEqual([wx.optional(v) for v in ("off", "None", "-", "LCPH", "")], ["", "", "", "LCPH", ""])
 
 
+class LessonsTest(unittest.TestCase):
+    """Our own forecast: the models without their usual mistakes, shown only when it has been closer than Open-Meteo."""
+    MISS = {"best_match": 2.0, "ecmwf_ifs025": -1.0, "gfs_seamless": 3.0, "icon_seamless": 0.0}
+
+    def learn(self, days=60, miss=None, noise=0.0):
+        zone, first = "Asia/Nicosia", datetime(2026, 10, 1)
+        times = [first + timedelta(hours=h) for h in range(24 * days)]
+        true = lambda t: 15 + (t.hour if t.hour < 13 else 24 - t.hour) / 2 + t.toordinal() % 5  # noqa: E731
+        rainy = lambda t: t.toordinal() % 3 == 0  # noqa: E731
+        hourly = {"time": [t.strftime("%Y-%m-%dT%H:%M") for t in times]}
+        for k, (m, off) in enumerate((miss or self.MISS).items()):
+            hourly[f"temperature_2m_previous_day1_{m}"] = [true(t) + off + noise * ((t.toordinal() * (k + 3)) % 7 - 3) for t in times]
+            hourly[f"precipitation_previous_day1_{m}"] = [0.1 if rainy(t) or k == 0 and t.toordinal() % 3 == 1 else 0 for t in times]
+        csv_ = "station,valid,tmpc,wxcodes\n" + "".join(
+            f"LCPH,{t.replace(tzinfo=wx.ZoneInfo(zone)).astimezone(timezone.utc):%Y-%m-%d %H:%M},{true(t)},{'-SHRA' if rainy(t) and t.hour == 5 else 'VCTS' if t.hour == 9 else 'M'}\n" for t in times)
+        return wx.lessons({"hourly": hourly}, wx.read_past_metar(csv_, zone), "LCPH")
+
+    def test_usual_mistakes_are_taken_off(self):
+        found = self.learn()
+        self.assertEqual((found["station"], found["days"], found["error"], found["open_meteo"]), ("LCPH", 39, 0, 2))
+        self.assertEqual([found["models"][m][1][0] for m in wx.LEARN_FROM], list(self.MISS.values()))
+        self.assertEqual(found["rain"], {"4": [20, 20], "1": [0, 20], "0": [0, 20]}, "a thunderstorm in the vicinity is not here")
+        daily = [{"date": "2026-12-01", "temperature_min": 12, "temperature_max": 22, "precipitation": 3}, {"date": "2026-12-02", "temperature_min": None, "temperature_max": 20, "precipitation": 0}]
+        columns = {"time": ["2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03"]}
+        for m, off in list(self.MISS.items())[1:]:
+            columns |= {f"temperature_2m_max_{m}": [20 + off] * 4, f"temperature_2m_min_{m}": [10 + off, 10 + off, None, 10], f"precipitation_sum_{m}": [0, 0, 0, 0]}
+        got = wx.own_forecast(found, {"daily": columns}, daily)
+        self.assertEqual(got["own"], {"station": "LCPH", "days": 39, "error": 0, "open_meteo": 2, "list": [{"date": "2026-12-01", "temperature_min": 10, "temperature_max": 20}]})
+        self.assertEqual(got["rain_check"], [{"date": "2026-12-01", "models": 1, "of": 4, "came": 0, "days": 20}, {"date": "2026-12-02", "models": 0, "of": 4, "came": 0, "days": 20}])
+
+    def test_nothing_is_shown_without_a_proof(self):
+        self.assertIsNone(self.learn(40)["models"], "too few days")
+        self.assertIsNone(self.learn(miss=dict.fromkeys(self.MISS, 0.0))["models"], "Open-Meteo is as good")
+        self.assertEqual(wx.lessons({}, {})["days"], 0)
+        self.assertEqual(wx.own_forecast(wx.lessons({}, {}), {}, []), {"own": None, "rain_check": None})
+
+    def test_the_archive_is_asked_for_the_whole_period_once(self):
+        now, asked = datetime(2026, 12, 27, 12, tzinfo=timezone.utc).timestamp(), []
+
+        def archive(url, *a):
+            asked.append(url)
+            return "station,valid,tmpc,wxcodes\n" + "".join(f"LCPH,2026-12-{26 if len(asked) == 1 else 27} {h:02}:00,{h},M\n" for h in range(22))
+        with unittest.mock.patch.object(wx, "http_get", archive):
+            past = wx.PastMetar(lambda: now, 0)
+            past.get({"id": "LCPH"}, "UTC")
+            self.assertEqual(past.get({"id": "LCPH"}, "UTC"), {"2026-12-26": (0, 21, False), "2026-12-27": (0, 21, False)})
+        self.assertIn("month1=8", asked[0])
+        self.assertIn("month1=12", asked[1])
+
+    def test_only_an_airport_nearby(self):
+        near = {"id": "LCPH", "latitude": wx.LATITUDE + .05, "longitude": wx.LONGITUDE}
+        with unittest.mock.patch.object(wx, "STATIONS", [dict(near, latitude=wx.LATITUDE + 1), near, dict(near, id="17600"), dict(near, country="ru")]):
+            self.assertEqual(wx.lessons_station(wx.HOME), near)
+            self.assertIn("lessons", wx.sources())
+            self.assertIsNone(wx.lessons_station(dict(wx.HOME, id="il-haifa")))
+        self.assertNotIn("lessons", wx.sources())
+        self.assertAlmostEqual(wx.cost("open-meteo.com", wx.past_forecasts_url(near, "Asia/Nicosia")), 6.86, 1)
+
+
 class IdleTest(unittest.TestCase):
     """IDLE_SECONDS: only the places with users are polled at the normal pace."""
 
@@ -952,6 +1011,9 @@ class StationsTest(unittest.TestCase):
         self.assertEqual(list(found), ["27612"])
         s = found["27612"]
         self.assertEqual((s["temperature"], s["pressure"], s["wind_speed"]), (-2.2, 998.8, 3))
+        self.assertIsNone(s["weather"], "the group is announced, but absent")
+        line = "27612,2026,12,26,12,00,AAXX 26121 27612 4{}58 82203 11022 21038 30096 49988 {} 333 10111==\n"
+        self.assertEqual([wx.read_synop(line.format(*x))["27612"]["weather"] for x in ((1, "76162"), (1, "79522"), (1, "71000"), (2, "52004"))], ["RA", "TSRA", "", ""])
         self.assertEqual(s["time"], datetime(2026, 12, 26, 9, tzinfo=timezone.utc).timestamp())
 
     def test_one_request_for_a_block(self):

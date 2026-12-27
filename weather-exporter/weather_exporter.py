@@ -6,7 +6,8 @@ Free sources without API keys, each polled on its own schedule:
                FORECAST_HOURS hours and FORECAST_DAYS days, sunrise and sunset;
   air_quality  Open-Meteo air quality API: European AQI, PM10, PM2.5, dust, ozone, NO2;
   metar        the METAR of a nearby airport (aviationweather.gov): what the instruments measure;
-  models       the highest temperature of the next days by three models: how far they disagree;
+  models       the next days by three models: how far they disagree, and what our own forecast is made of;
+  lessons      once a day: what the models promised for the last months against the reports of the airport nearby;
   official     the official forecast of the national weather service through WMO World Weather;
   warnings     official weather warnings from MeteoAlarm (Atom feed of one country).
 Model and station readings share metric names and differ by the `source` label (model / station),
@@ -42,8 +43,9 @@ import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from zoneinfo import ZoneInfo
 
-__version__ = "1.15.0"
+__version__ = "1.16.0"
 
 
 def load_config(path):
@@ -110,6 +112,7 @@ INTERVALS = {  # seconds between polls of each source (minimum 60)
     "air_global": 10800,  # the second opinion, a coarse grid
     "air_silam": 21600,  # computed once a day, a slow server
     "models": 21600,  # how far the weather models disagree
+    "lessons": 86400,  # how wrong they were
     "roshydromet": 1800,
     "ims": 900,
     "kktc_official": 3600,
@@ -147,6 +150,8 @@ PAUSE_SECONDS = 120  # after "429 too many requests" the whole host is left alon
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 MARINE_URL = "https://marine-api.open-meteo.com/v1/marine"
 AIR_QUALITY_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
+PAST_FORECASTS_URL = "https://previous-runs-api.open-meteo.com/v1/forecast"  # what was forecast a day before
+PAST_METAR_URL = "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py"  # Iowa State University, reports of all airports, keyless
 METAR_URL = "https://aviationweather.gov/api/data/metar"
 SYNOP_URL = "https://www.ogimet.com/cgi-bin/getsynop"  # keyless; asks not to be polled often
 WMO_URL = "https://worldweather.wmo.int/en/json/{}_en.json"
@@ -621,7 +626,7 @@ def json_metar(data):
                       "weather_wind_direction_degrees": "wind_direction", "weather_pressure_msl_hpa": "pressure",
                       "weather_visibility_meters": "visibility"})
     info = next(labels for name, _, labels in v.items if name == "weather_metar_info")
-    return {"station": {"service": "metar", "id": info["station"], "name": info["name"], **station}}
+    return {"station": {"service": "metar", "id": info["station"], "name": info["name"], **station, "weather": info["weather"]}}
 
 
 def metar_stations(reports):
@@ -637,6 +642,10 @@ def metar_stations(reports):
     return out
 
 
+# Present weather of a SYNOP report in the letters of a METAR: by both digits, else by the first one.
+SYNOP_WEATHER = {"17": "TS", "4": "FG", "5": "DZ", "6": "RA", "7": "SN", "8": "SHRA", "85": "SHSN", "86": "SHSN", "9": "TSRA", "91": "RA", "92": "RA", "93": "SN", "94": "SN"}
+
+
 def read_synop(text):
     """station id -> measurement from the CSV of ogimet.com: station,year,month,day,hour,minute,report (FM-12 SYNOP)."""
     out = {}
@@ -648,7 +657,8 @@ def read_synop(text):
         i = groups.index("AAXX")
         at = datetime(*(int(v) for v in row[1:6]), tzinfo=timezone.utc).timestamp()
         body = groups[i + 3:]  # after AAXX, YYGGi and the station number
-        found = {"service": "synop", "id": row[0], "time": at, "temperature": None, "wind_speed": None, "pressure": None}
+        found = {"service": "synop", "id": row[0], "time": at, "temperature": None, "wind_speed": None, "pressure": None,
+                 "weather": "" if body and groups[i + 3][1:2] in ("2", "5") else None}  # 2 and 5: nothing to report
         if len(body) > 1 and re.fullmatch(r".\d{4}", body[1]):
             found["wind_speed"] = round(int(body[1][3:]) * (1 if groups[i + 1][-1] in "01" else KNOT), 1)
         for g in body[2:]:
@@ -658,6 +668,8 @@ def read_synop(text):
                 found["temperature"] = int(g[2:]) / 10 * (-1 if g[1] == "1" else 1)
             elif re.fullmatch(r"4\d{4}", g):
                 found["pressure"] = int(g[1:]) / 10 + (1000 if g[1] == "0" else 0)
+            elif re.fullmatch(r"7\d{4}", g):
+                found["weather"] = SYNOP_WEATHER.get(g[1:3], SYNOP_WEATHER.get(g[1], ""))
         if found["temperature"] is not None and at > out.get(row[0], {}).get("time", 0):
             out[row[0]] = found
     return out
@@ -731,6 +743,7 @@ KKTC_SKY = {"A": "Fine", "AB": "Mainly Fine", "PB": "Partly Cloudy", "CB": "Clou
             "KY": "Heavy Rain", "HSY": "Light Showers", "MSY": "Light Showers", "SY": "Showers", "KSY": "Heavy Showers",
             "GSY": "Thunderstorms", "GGS": "Thunderstorms", "KGY": "Thunderstorms", "KGSY": "Thunderstorms",
             "HKY": "Light Snow", "K": "Snow", "KY-K": "Snow", "SIS": "Fog", "PUS": "Haze", "TOZ": "Dust", "RZG": "Windy"}
+KKTC_WEATHER = {k: code for k, v in KKTC_SKY.items() for word, code in (("Rain", "RA"), ("Showers", "SHRA"), ("Thunder", "TSRA"), ("Snow", "SN"), ("Fog", "FG")) if word in v}
 
 
 def html_rows(page):
@@ -761,7 +774,8 @@ def read_kktc_station(page, station):
             return {"service": "kktc", "id": station, "name": station, "time": at, "temperature": leading_number(c[4]),
                     "wind_speed": scaled(speed.group(1).replace(",", "."), KNOT) if speed else None, "wind_gust": None,
                     "wind_direction": number(direction.group(1)) if direction else None,
-                    "pressure": leading_number(c[6]), "visibility": None if sky is None else sky * 1000}
+                    "pressure": leading_number(c[6]), "visibility": None if sky is None else sky * 1000,
+                    "weather": KKTC_WEATHER.get(c[2].strip("[]"), "")}
     raise ValueError(f"no station {station} on the page")
 
 
@@ -1213,6 +1227,8 @@ def json_part(name, data, now, offset=0):
         return json_marine(data)
     if name == "models":
         return json_models(data)
+    if name == "lessons":
+        return {}  # see own_forecast
     if name == "warnings":
         return {"warnings": read_warnings(data, now)}
     if name == "official":
@@ -1228,7 +1244,8 @@ def cost(host, url):
         return len("".join(query.get("q", [])))
     if host == "open-meteo.com":
         models = len(query.get("models", [""])[0].split(","))
-        return max(1.0, models * sum(len(v.split(",")) for k in ("current", "minutely_15", "hourly", "daily") for v in query.get(k, [])) / 10)
+        weeks = max(1.0, int(query.get("past_days", ["0"])[0]) / 14)  # a longer period is several requests too
+        return max(1.0, weeks * models * sum(len(v.split(",")) for k in ("current", "minutely_15", "hourly", "daily") for v in query.get(k, [])) / 10)
     return 1
 
 
@@ -1324,7 +1341,146 @@ DISAGREE = 4  # degrees
 def models_url(place=HOME):
     return FORECAST_URL + "?" + urllib.parse.urlencode({
         "latitude": place["latitude"], "longitude": place["longitude"], "timezone": place["timezone"], "past_days": COMPARED_PAST,
-        "forecast_days": 4, "daily": "temperature_2m_max", "models": ",".join(COMPARED)})
+        "forecast_days": 4, "daily": "temperature_2m_max,temperature_2m_min,precipitation_sum", "models": ",".join(COMPARED)})
+
+
+# --- Our own forecast: four models, each without its usual mistake at the airport nearby ----------
+LEARN_FROM = ("best_match", *COMPARED)  # best_match is the forecast of Open-Meteo itself
+LEARN_DAYS = 120  # rain is rare: it needs a long period
+LEARN_RADIUS = 20  # km from the place to the airport
+USUAL_DAYS = 30  # the usual mistake changes with the season
+FIRST_DAYS = 21  # nothing is said before
+CHECKED_DAYS = 30  # and nothing is shown until so many days have been checked
+BETTER = 0.1  # shown only when it is wrong by a tenth (and by 0.1 degrees) less than Open-Meteo
+WET = 1  # mm a day: the model promises rain
+RAIN_CASES = 10  # days with the same promise
+RAIN = re.compile("RA|DZ|SN|TS|SG|PL|GR|GS|UP")
+
+
+def lessons_station(place):
+    """The nearest airport of the country within LEARN_RADIUS, or None."""
+    found = [s for s in STATIONS if not str(s["id"]).isdigit() and s.get("country", "") == country_of(place["id"]) and kilometres(place, s) <= LEARN_RADIUS]
+    return min(found, key=lambda s: kilometres(place, s), default=None)
+
+
+def past_forecasts_url(station, zone):
+    """For the airport itself, not for the town: the difference between the two places is not a mistake."""
+    return PAST_FORECASTS_URL + "?" + urllib.parse.urlencode({
+        "latitude": station["latitude"], "longitude": station["longitude"], "timezone": zone, "past_days": LEARN_DAYS, "forecast_days": 1,
+        "hourly": "temperature_2m_previous_day1,precipitation_previous_day1", "models": ",".join(LEARN_FROM)})
+
+
+def past_metar_url(station, now, days=LEARN_DAYS):
+    first, last = (time.gmtime(now + DAY * d) for d in (-days - 1, 1))
+    return PAST_METAR_URL + "?" + urllib.parse.urlencode({
+        "station": station["id"], "data": ["tmpc", "wxcodes"], "tz": "Etc/UTC", "format": "onlycomma", "latlon": "no", "missing": "M", "trace": "T", "report_type": [3, 4],
+        "year1": first.tm_year, "month1": first.tm_mon, "day1": first.tm_mday, "year2": last.tm_year, "month2": last.tm_mon, "day2": last.tm_mday}, doseq=True)
+
+
+def read_past_metar(text, zone):
+    """local date -> (lowest, highest, was there rain or snow); the days with a gap are left out."""
+    days, zone = {}, ZoneInfo(zone)
+    for row in csv.DictReader(io.StringIO(text)):
+        temp = number(row.get("tmpc"))
+        if temp is not None:
+            at = datetime.strptime(row["valid"], "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).astimezone(zone)
+            days.setdefault(at.date().isoformat(), []).append((at.hour, temp, bool(RAIN.search(re.sub(r"\bVC\w+", "", row.get("wxcodes") or "")))))
+    return {d: (min(t for _, t, _ in x), max(t for _, t, _ in x), any(w for *_, w in x)) for d, x in days.items() if len({h for h, *_ in x}) >= 20}
+
+
+class PastMetar:
+    """The days seen by every airport. The archive is asked for the whole period once, then for the last days; one request at a time."""
+
+    def __init__(self, clock=time.time, pause=5):
+        self.clock, self.pause, self.lock, self.days = clock, pause, threading.Lock(), {}
+
+    def get(self, station, zone):
+        with self.lock:
+            now, known = self.clock(), self.days.get((station["id"], zone), {})
+            recent = max(known, default="") >= time.strftime("%Y-%m-%d", time.gmtime(now - 5 * DAY))
+            text = http_get(past_metar_url(station, now, 7 if recent else LEARN_DAYS), "text/csv, text/plain", 60)
+            time.sleep(self.pause)
+            since = time.strftime("%Y-%m-%d", time.gmtime(now - (LEARN_DAYS + 2) * DAY))
+            found = {d: v for d, v in {**known, **read_past_metar(text, zone)}.items() if d >= since}
+            self.days[station["id"], zone] = found
+            return found
+
+
+PAST_METAR = PastMetar()
+
+
+def average(values):
+    return sum(values) / len(values)
+
+
+def lessons(forecasts, seen, station=""):
+    """{station, days, error, open_meteo, models: {model: [[usual mistake, weight] of the lowest, of the highest]}, rain: {models that promised it: [came, days]}}.
+    `models` is None unless our forecast has been closer than Open-Meteo: every day is checked by what was known before it."""
+    hourly, promised = forecasts.get("hourly") or {}, {}
+    for model in LEARN_FROM:
+        for i, when in enumerate(hourly.get("time") or []):
+            temp, rain = (column(hourly, f"{k}_previous_day1_{model}", i) for k in ("temperature_2m", "precipitation"))
+            if temp is not None:
+                promised.setdefault(when[:10], {}).setdefault(model, []).append((temp, rain or 0))
+    days = [d for d in sorted(promised) if d in seen and all(len(promised[d].get(m, ())) >= 23 for m in LEARN_FROM)]
+    out = {"station": station, "days": max(0, len(days) - FIRST_DAYS), "error": None, "open_meteo": None, "models": None, "rain": {}}
+    for d in days:
+        n = str(sum(sum(r for _, r in promised[d][m]) >= WET for m in LEARN_FROM))
+        came, all_days = out["rain"].get(n, [0, 0])
+        out["rain"][n] = [came + seen[d][2], all_days + 1]
+    if out["days"] < CHECKED_DAYS:
+        return out
+    ours, theirs, learnt = [], [], {m: [] for m in LEARN_FROM}
+    for edge, pick in ((0, min), (1, max)):
+        miss = {m: [pick(t for t, _ in promised[d][m]) - seen[d][edge] for d in days] for m in LEARN_FROM}
+
+        def usual(end):
+            found = {}
+            for m, v in miss.items():
+                last = v[max(0, end - USUAL_DAYS):end]
+                bias = average(last)
+                found[m] = [round(bias, 2), round(1 / max(average([abs(x - bias) for x in last]), 0.2) ** 2, 3)]
+            return found
+        for i in range(FIRST_DAYS, len(days)):
+            known = usual(i)
+            ours.append(abs(sum(w * (miss[m][i] - b) for m, (b, w) in known.items()) / sum(w for _, w in known.values())))
+            theirs.append(abs(miss["best_match"][i]))
+        for m, v in usual(len(days)).items():
+            learnt[m].append(v)
+    out.update(error=round(average(ours), 2), open_meteo=round(average(theirs), 2))
+    if average(theirs) - average(ours) >= BETTER * max(1, average(theirs)):
+        out["models"] = learnt
+    return out
+
+
+def fetch_lessons(place, station):
+    return lessons(json.loads(http_get(past_forecasts_url(station, place["timezone"]), timeout=60)),
+                   PAST_METAR.get(station, place["timezone"]), station["id"])
+
+
+def own_forecast(learnt, models, daily):
+    """{own, rain_check}: the days of our forecast, and how often it rained when as many models promised rain."""
+    days = models.get("daily") or {}
+    rows_ = {d["date"]: d for d in daily}
+    own, rain = [], []
+    for i, date in enumerate(days.get("time") or []):
+        if date not in rows_:
+            continue
+        def of(key, name):
+            return {"best_match": number(rows_[date].get(key)), **{m: column(days, f"{name}_{m}", i) for m in COMPARED}}
+        if learnt["models"]:
+            edges = []
+            for edge, key, name in ((0, "temperature_min", "temperature_2m_min"), (1, "temperature_max", "temperature_2m_max")):
+                found = [(v - learnt["models"][m][edge][0], learnt["models"][m][edge][1]) for m, v in of(key, name).items() if v is not None]
+                edges.append(round(sum(v * w for v, w in found) / sum(w for _, w in found), 1) if len(found) >= 3 else None)
+            if None not in edges and edges[0] <= edges[1]:
+                own.append({"date": date, "temperature_min": edges[0], "temperature_max": edges[1]})
+        wet = [v for v in of("precipitation", "precipitation_sum").values() if v is not None]
+        n = sum(v >= WET for v in wet)
+        came, all_days = learnt["rain"].get(str(n), [0, 0])
+        if len(wet) == len(LEARN_FROM) and all_days >= RAIN_CASES:
+            rain.append({"date": date, "models": n, "of": len(wet), "came": came, "days": all_days})
+    return {"own": {**{k: learnt[k] for k in ("station", "days", "error", "open_meteo")}, "list": own} if own else None, "rain_check": rain or None}
 
 
 def marine_url(place=HOME):
@@ -1384,6 +1540,9 @@ def sources(place=HOME, warnings=True):
     """name -> (fetch() -> raw data, build(metrics, data)) for the enabled sources."""
     out = {"forecast": (lambda: json.loads(http_get(forecast_url(place))), build_forecast),
            "models": (lambda: json.loads(http_get(models_url(place))), no_metrics)}
+    airport = lessons_station(place)
+    if airport:
+        out["lessons"] = (lambda: fetch_lessons(place, airport), no_metrics)
     if AIR_QUALITY:
         out["air_quality"] = (lambda: json.loads(http_get(air_quality_url(place))), build_air_quality)
         if in_europe(place):  # elsewhere air_quality is the global model itself
@@ -1565,7 +1724,7 @@ class Poller:
                "location": {**{k: self.place[k] for k in ("id", "name", "latitude", "longitude")}, "timezone": self.place["timezone"]},
                "utc_offset_seconds": next((d.get("utc_offset_seconds") or 0 for name, d, _, _ in snapshot if name == "forecast" and d), 0),
                "current": None, "hourly": [], "daily": [], "station": None, "air": None, "air_global": None, "air_silam": None, "air_station": None, "official": None, "warnings": None,
-               "minutes": [], "sea": None, "spread": None,
+               "minutes": [], "sea": None, "spread": None, "own": None, "rain_check": None,
                "sources": {name: {"ok": ok, "updated": None if at is None else round(at)} for name, _, ok, at in snapshot}}
         offset = out["utc_offset_seconds"]
         for name, data, _, _ in snapshot:
@@ -1574,6 +1733,12 @@ class Poller:
                     out.update(json_part(name, data, now, offset))
                 except Exception as e:  # one odd source must not take the others down
                     log(f"{name}: no JSON: {type(e).__name__}: {e}")
+        parts = {name: data for name, data, _, _ in snapshot if data is not None}
+        if "lessons" in parts and "models" in parts:
+            try:
+                out.update(own_forecast(parts["lessons"], parts["models"], out["daily"]))
+            except Exception as e:
+                log(f"own forecast: {type(e).__name__}: {e}")
         cur = out["current"]
         if not cur or cur["temperature"] is None:
             return None
@@ -1714,6 +1879,7 @@ class Places:
         instruments.refresh(3, user)
         found = {**(instruments.fresh("stations_metar", user) or {}), **(instruments.fresh("stations_synop", user) or {})}
         return [{**{k: found[s["id"]][k] for k in ("service", "id", "time", "temperature")}, **{k: s[k] for k in ("name", "latitude", "longitude")},
+                 **{k: found[s["id"]][k] for k in ("weather", "wind_speed", "wind_gust", "visibility") if found[s["id"]].get(k) is not None},
                  "near": kilometres(place, s) < STATION_RADIUS}
                 for s in self.stations if s["id"] in found and s.get("country", "") == country_of(place["id"])]
 

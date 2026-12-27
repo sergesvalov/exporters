@@ -6,6 +6,7 @@ sources that need no API key or account:
 | Source | What | Default poll |
 |--------|------|--------------|
 | `forecast`: [Open-Meteo](https://open-meteo.com) forecast API | Current conditions (model data, 15-minute steps), the next 48 hours, the next 7 days, sunrise and sunset | 15 min |
+| `lessons`: Open-Meteo previous runs API and the METAR archive of Iowa State University | How wrong the forecasts for tomorrow were over 120 days: `own` and `rain_check` | 24 h |
 | `air_quality`: Open-Meteo air quality API | European AQI, PM10, PM2.5, Saharan dust, ozone, NO2 | 1 h |
 | `metar`: METAR of a nearby airport ([aviationweather.gov](https://aviationweather.gov/data/api/)) | What the instruments measure: temperature, dew point, wind, pressure, visibility, clouds | 10 min |
 | `official`: [WMO World Weather](https://worldweather.wmo.int) | The official forecast of the national weather service (for Cyprus: the Department of Meteorology) | 1 h |
@@ -85,6 +86,7 @@ What the services ask for (read on 2026-12-26):
 |---|---|---|
 | [Open-Meteo](https://open-meteo.com/en/terms) | Free for non-commercial use: under 10 000 calls a day, 5 000 an hour, 600 a minute for an address; misuse is blocked without notice. A request for more than 10 variables is [several calls](https://open-meteo.com/en/pricing): the forecast is 3.6, the air 2.3. | What a request costs is counted, not the requests. |
 | [aviationweather.gov](https://aviationweather.gov/data/api/) | At most 100 requests a minute, an own User-Agent; most reports come once an hour. | One request for the stations of a country, every 20 minutes. |
+| [Iowa Environmental Mesonet](https://mesonet.agron.iastate.edu/request/download.phtml) (METAR archive) | Quick requests one after another get `429`. | Once a day for an airport, one at a time with a pause; 120 days the first time, then a week. |
 | [ogimet.com](https://www.ogimet.com/getsynop_help.phtml.en) | "Please, don't abuse"; its `robots.txt` closes the site to crawlers, the documented `getsynop` is offered for programs. | One request for a block of station numbers, once an hour, only for the countries in use. |
 | [Cyprus air quality](https://www.airquality.dli.mlsi.gov.cy/robots.txt) | `Crawl-delay: 10`. | One page for all stations, every 30 minutes. |
 | [FMI](https://en.ilmatieteenlaitos.fi/open-data-manual-fmi-wfs-services) (SILAM) | 20 000 downloads a day for its open data service; the THREDDS server states no limit. | Every 6 hours. |
@@ -205,6 +207,16 @@ Central Europe and North America Open-Meteo interpolates it from hourly models, 
 
 `spread` tells how far three models (ECMWF, GFS, ICON) disagree about the highest temperature of today and the next three days: `date`,
 `low`, `high` and `sure`, which is `false` from 4° on. Their usual difference at the place over the week before does not count. Asked every six hours.
+
+`own` is our forecast of the lowest and highest temperature (`list`) for a place with an airport of its country within 20 km: ECMWF, GFS, ICON and the best
+match of Open-Meteo, each without its usual mistake of the last 30 days and weighted by how steady it has been. `station` is the airport, `days` how many
+past days it was checked on, `error` and `open_meteo` the mean mistakes for tomorrow in °C, both at the airport itself. Every day is checked only by
+what was known before it. `null` = no airport, fewer than 30 checked days, or not better than Open-Meteo by a tenth.
+
+`rain_check` tells for the next days how many models (`models` of `of`) promise 1 mm or more, and on how many of the past days with the same number
+(`came` of `days`) the airport reported rain or snow; the days with fewer than ten such cases are left out.
+
+`station` has `weather`, the phenomena in METAR letters (`-RA`, `TSRA`, empty = none), of synoptic stations and of the Northern Cyprus ones too.
 
 `dust_waves` of a model are the spells with 150 µg/m³ of dust or more (`start`, `end`, `peak`; `null` = outside the series), of
 `air_station` the measured ones, PM10 of 120 or more, kept in memory for three days.
