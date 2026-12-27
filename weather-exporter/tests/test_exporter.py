@@ -4,6 +4,7 @@ import os
 import sys
 import threading
 import time
+import tempfile
 import unittest
 import unittest.mock
 import urllib.error
@@ -788,7 +789,7 @@ class LessonsTest(unittest.TestCase):
             hourly[f"precipitation_previous_day1_{m}"] = [0.1 if rainy(t) or k == 0 and t.toordinal() % 3 == 1 else 0 for t in times]
         csv_ = "station,valid,tmpc,wxcodes\n" + "".join(
             f"LCPH,{t.replace(tzinfo=wx.ZoneInfo(zone)).astimezone(timezone.utc):%Y-%m-%d %H:%M},{true(t)},{'-SHRA' if rainy(t) and t.hour == 5 else 'VCTS' if t.hour == 9 else 'M'}\n" for t in times)
-        return wx.lessons({"hourly": hourly}, wx.read_past_metar(csv_, zone), "LCPH")
+        return wx.lessons({"hourly": hourly}, wx.days_seen(wx.read_past_metar(csv_), zone), "LCPH")
 
     def test_usual_mistakes_are_taken_off(self):
         found = self.learn()
@@ -809,18 +810,52 @@ class LessonsTest(unittest.TestCase):
         self.assertEqual(wx.lessons({}, {})["days"], 0)
         self.assertEqual(wx.own_forecast(wx.lessons({}, {}), {}, []), {"own": None, "rain_check": None})
 
-    def test_the_archive_is_asked_for_the_whole_period_once(self):
-        now, asked = datetime(2026, 12, 27, 12, tzinfo=timezone.utc).timestamp(), []
+    def test_past_days_are_asked_once_and_kept(self):
+        now, asked = [datetime(2026, 12, 27, 12, tzinfo=timezone.utc).timestamp()], []
 
-        def archive(url, *a):
+        def source(url, *a, **k):
             asked.append(url)
-            return "station,valid,tmpc,wxcodes\n" + "".join(f"LCPH,2026-12-{26 if len(asked) == 1 else 27} {h:02}:00,{h},M\n" for h in range(22))
-        with unittest.mock.patch.object(wx, "http_get", archive):
-            past = wx.PastMetar(lambda: now, 0)
-            past.get({"id": "LCPH"}, "UTC")
-            self.assertEqual(past.get({"id": "LCPH"}, "UTC"), {"2026-12-26": (0, 21, False), "2026-12-27": (0, 21, False)})
-        self.assertIn("month1=8", asked[0])
-        self.assertIn("month1=12", asked[1])
+            if len(asked) > 4:
+                raise OSError("no answer")
+            day = 26 if len(asked) < 3 else 27
+            if "iastate" in url:
+                return "station,valid,tmpc,wxcodes\n" + "".join(f"LCPH,2026-12-{day} {h:02}:00,{h},{'-RA' if h == 3 else 'M'}\n" for h in range(22))
+            return json.dumps({"hourly": {"time": [f"2026-12-{day}T00:00"], "temperature_2m_previous_day1_best_match": [day]}})
+        with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.object(wx, "http_get", source), unittest.mock.patch.object(wx, "DATA_DIR", folder):
+            get = lambda: wx.Past(lambda: now[0], 0).get({"id": "LCPH", "latitude": 1, "longitude": 2}, "UTC")  # noqa: E731 - every time as after a restart
+            get()
+            both = ({"hourly": {"time": ["2026-12-26T00:00", "2026-12-27T00:00"], "temperature_2m_previous_day1_best_match": [26, 27]}},
+                    {"2026-12-26": (0, 21, True), "2026-12-27": (0, 21, True)})
+            self.assertEqual(get(), both)
+            self.assertEqual(get(), both, "the sources are silent: the kept days are used")
+            now[0] += 30 * 86400
+            self.assertRaises(OSError, get)
+        self.assertTrue("month1=8" in asked[0] and "past_days=120" in asked[1] and "month1=12" in asked[2] and "past_days=7" in asked[3])
+
+    def test_past_years_are_fetched_once(self):
+        now, asked = [datetime(2026, 12, 27, tzinfo=timezone.utc).timestamp()], []
+        place = {"id": "paphos", "latitude": 34.77, "longitude": 32.42, "timezone": "Asia/Nicosia"}
+
+        def source(url, *a, **k):
+            asked.append(url)
+            return json.dumps({"hourly": {"time": ["t"] * 8760, "temperature_2m": [1.5] * 8760, "precipitation": [0] * 8760}})
+        places = unittest.mock.Mock(pollers={"paphos": 1}, stations=[{"id": "LCPH"}])
+        with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.object(wx, "http_get", source), unittest.mock.patch.object(wx, "DATA_DIR", folder), \
+                unittest.mock.patch.object(wx, "HOSTS", unittest.mock.Mock(**{"used.return_value": 0.1})) as hosts:
+            years = wx.Years([place], lambda: now[0])
+            self.assertEqual([y for _, y in years.wanted()], [2025, 2024])
+            while years.step():
+                pass
+            self.assertEqual((len(asked), years.years("paphos")), (2, [2024, 2025]))
+            now[0] += 13 * 86400
+            hosts.used.return_value = 0.35
+            self.assertFalse(years.step(), "the limit is for the weather first")
+            self.assertEqual([y for _, y in years.wanted()], [2026], "a year is over")
+            self.assertEqual(wx.archive_answer(places, "", "", ""), {"years": {"paphos": [2024, 2025]}})
+            self.assertEqual(wx.archive_answer(places, "paphos", "2024", "")["hourly"]["temperature_2m"][0], 1.5)
+            for no in (("paphos", "2026", ""), ("../x", "2020", ""), ("paphos", "../1", ""), ("", "", "../../x"), ("", "", "LCPH")):
+                self.assertIsNone(wx.archive_answer(places, *no))
+        self.assertAlmostEqual(wx.cost("open-meteo.com", wx.archive_url(place, 2025)), 26.07, 2)
 
     def test_only_an_airport_nearby(self):
         near = {"id": "LCPH", "latitude": wx.LATITUDE + .05, "longitude": wx.LONGITUDE}

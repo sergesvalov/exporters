@@ -45,7 +45,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
-__version__ = "1.16.0"
+__version__ = "1.17.0"
 
 
 def load_config(path):
@@ -121,6 +121,9 @@ INTERVALS = {  # seconds between polls of each source (minimum 60)
     "stations_metar": 1200,  # reported once or twice an hour
     "stations_synop": 3600,  # reported every three hours
 }
+DATA_DIR = optional(setting("DATA_DIR", "data_dir", ""))  # where the archive is kept; empty = nothing is written
+ARCHIVE_PLACES = as_list(setting("ARCHIVE_PLACES", "archive_places", []))  # ids of the places whose past years are fetched into DATA_DIR
+ARCHIVE_YEARS = int(setting("ARCHIVE_YEARS", "archive_years", 2))
 API_CACHE_SECONDS = 30  # /api/weather is rebuilt at most this often, however many clients ask
 HISTORY_CACHE_SECONDS = 600  # /api/history asks the source at most this often per place
 HISTORY_DAYS = 7  # full days before today in /api/history
@@ -145,6 +148,7 @@ LIMITS = {  # what a service allows an address, (seconds, amount); a request for
 OWN_LIMIT = ((MINUTE, 60), (DAY, 1000))  # our own ceiling where the service states none
 QUOTA_STOP = 0.75  # nobody is served past this share of a limit
 QUOTA_IDLE = 0.4  # and the places without users past this one
+QUOTA_ARCHIVE = 0.3  # the archive of past years is filled only below this one
 PAUSE_SECONDS = 120  # after "429 too many requests" the whole host is left alone this long, or as long as it says
 
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
@@ -1244,6 +1248,9 @@ def cost(host, url):
         return len("".join(query.get("q", [])))
     if host == "open-meteo.com":
         models = len(query.get("models", [""])[0].split(","))
+        if "start_date" in query:
+            first, last = (datetime.strptime(query[k][0], "%Y-%m-%d") for k in ("start_date", "end_date"))
+            return max(1.0, ((last - first).days + 1) / 14) * max(1.0, len(query["hourly"][0].split(",")) / 10)
         weeks = max(1.0, int(query.get("past_days", ["0"])[0]) / 14)  # a longer period is several requests too
         return max(1.0, weeks * models * sum(len(v.split(",")) for k in ("current", "minutely_15", "hourly", "daily") for v in query.get(k, [])) / 10)
     return 1
@@ -1347,6 +1354,8 @@ def models_url(place=HOME):
 # --- Our own forecast: four models, each without its usual mistake at the airport nearby ----------
 LEARN_FROM = ("best_match", *COMPARED)  # best_match is the forecast of Open-Meteo itself
 LEARN_DAYS = 120  # rain is rare: it needs a long period
+ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
+ARCHIVE_HOURLY = ("temperature_2m", "relative_humidity_2m", "precipitation", "weather_code", "cloud_cover", "wind_speed_10m", "wind_gusts_10m")
 LEARN_RADIUS = 20  # km from the place to the airport
 USUAL_DAYS = 30  # the usual mistake changes with the season
 FIRST_DAYS = 21  # nothing is said before
@@ -1357,16 +1366,33 @@ RAIN_CASES = 10  # days with the same promise
 RAIN = re.compile("RA|DZ|SN|TS|SG|PL|GR|GS|UP")
 
 
+def read_kept(name):
+    """A document of the archive, None when it is not there."""
+    try:
+        with gzip.open(os.path.join(DATA_DIR, name), "rt", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, EOFError, ValueError):
+        return None
+
+
+def keep(name, doc):
+    path = os.path.join(DATA_DIR, name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with gzip.open(path + ".new", "wt", encoding="utf-8") as f:
+        json.dump(doc, f, ensure_ascii=False, separators=(",", ":"))
+    os.replace(path + ".new", path)
+
+
 def lessons_station(place):
     """The nearest airport of the country within LEARN_RADIUS, or None."""
     found = [s for s in STATIONS if not str(s["id"]).isdigit() and s.get("country", "") == country_of(place["id"]) and kilometres(place, s) <= LEARN_RADIUS]
     return min(found, key=lambda s: kilometres(place, s), default=None)
 
 
-def past_forecasts_url(station, zone):
+def past_forecasts_url(station, zone, days=LEARN_DAYS):
     """For the airport itself, not for the town: the difference between the two places is not a mistake."""
     return PAST_FORECASTS_URL + "?" + urllib.parse.urlencode({
-        "latitude": station["latitude"], "longitude": station["longitude"], "timezone": zone, "past_days": LEARN_DAYS, "forecast_days": 1,
+        "latitude": station["latitude"], "longitude": station["longitude"], "timezone": zone, "past_days": days, "forecast_days": 1,
         "hourly": "temperature_2m_previous_day1,precipitation_previous_day1", "models": ",".join(LEARN_FROM)})
 
 
@@ -1377,36 +1403,109 @@ def past_metar_url(station, now, days=LEARN_DAYS):
         "year1": first.tm_year, "month1": first.tm_mon, "day1": first.tm_mday, "year2": last.tm_year, "month2": last.tm_mon, "day2": last.tm_mday}, doseq=True)
 
 
-def read_past_metar(text, zone):
+def read_past_metar(text):
+    """UTC time -> [temperature, weather] of every report."""
+    return {row["valid"]: [number(row["tmpc"]), "" if row.get("wxcodes") in (None, "M") else row["wxcodes"]]
+            for row in csv.DictReader(io.StringIO(text)) if number(row.get("tmpc")) is not None}
+
+
+def days_seen(reports, zone):
     """local date -> (lowest, highest, was there rain or snow); the days with a gap are left out."""
     days, zone = {}, ZoneInfo(zone)
-    for row in csv.DictReader(io.StringIO(text)):
-        temp = number(row.get("tmpc"))
-        if temp is not None:
-            at = datetime.strptime(row["valid"], "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).astimezone(zone)
-            days.setdefault(at.date().isoformat(), []).append((at.hour, temp, bool(RAIN.search(re.sub(r"\bVC\w+", "", row.get("wxcodes") or "")))))
+    for when, (temp, weather) in reports.items():
+        at = datetime.strptime(when, "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).astimezone(zone)
+        days.setdefault(at.date().isoformat(), []).append((at.hour, temp, bool(RAIN.search(re.sub(r"\bVC\w+", "", weather)))))
     return {d: (min(t for _, t, _ in x), max(t for _, t, _ in x), any(w for *_, w in x)) for d, x in days.items() if len({h for h, *_ in x}) >= 20}
 
 
-class PastMetar:
-    """The days seen by every airport. The archive is asked for the whole period once, then for the last days; one request at a time."""
+class Past:
+    """What was promised for the airports and what they saw. The sources are asked for the whole period once, then for the last days;
+    everything is kept in DATA_DIR and never thrown away. The METAR archive gets one request at a time."""
 
     def __init__(self, clock=time.time, pause=5):
-        self.clock, self.pause, self.lock, self.days = clock, pause, threading.Lock(), {}
+        self.clock, self.pause, self.lock, self.memory = clock, pause, threading.Lock(), {}
 
     def get(self, station, zone):
+        """(forecasts, days seen) of the last LEARN_DAYS."""
+        name = f"stations/{station['id']}.json.gz"
         with self.lock:
-            now, known = self.clock(), self.days.get((station["id"], zone), {})
-            recent = max(known, default="") >= time.strftime("%Y-%m-%d", time.gmtime(now - 5 * DAY))
-            text = http_get(past_metar_url(station, now, 7 if recent else LEARN_DAYS), "text/csv, text/plain", 60)
-            time.sleep(self.pause)
-            since = time.strftime("%Y-%m-%d", time.gmtime(now - (LEARN_DAYS + 2) * DAY))
-            found = {d: v for d, v in {**known, **read_past_metar(text, zone)}.items() if d >= since}
-            self.days[station["id"], zone] = found
-            return found
+            now = self.clock()
+            known = (read_kept(name) if DATA_DIR else self.memory.get(name)) or {"metar": {}, "forecast": {}}
+            recent = min(max(known[k], default="") for k in known) >= time.strftime("%Y-%m-%d", time.gmtime(now - 5 * DAY))
+            days = 7 if recent else LEARN_DAYS
+            try:
+                metar = read_past_metar(http_get(past_metar_url(station, now, days), "text/csv, text/plain", 60))
+                time.sleep(self.pause)
+                hourly = json.loads(http_get(past_forecasts_url(station, zone, days), timeout=60)).get("hourly") or {}
+            except OSError as e:
+                if not recent:
+                    raise
+                log(f"past days of {station['id']}: {type(e).__name__}: {e}, the kept ones are used")
+            else:
+                names = [k for k in hourly if k != "time"]
+                fresh = {t: {k: hourly[k][i] for k in names} for i, t in enumerate(hourly.get("time") or [])}
+                known = {"metar": {**known["metar"], **metar}, "forecast": {**known["forecast"], **fresh}}
+                if DATA_DIR:
+                    keep(name, known)
+                else:
+                    self.memory[name] = known
+        since = time.strftime("%Y-%m-%d", time.gmtime(now - LEARN_DAYS * DAY))
+        times = sorted(t for t in known["forecast"] if t >= since)
+        names = dict.fromkeys(k for t in times for k in known["forecast"][t])
+        return ({"hourly": {"time": times, **{k: [known["forecast"][t].get(k) for t in times] for k in names}}},
+                days_seen({t: v for t, v in known["metar"].items() if t >= since}, zone))
 
 
-PAST_METAR = PastMetar()
+PAST = Past()
+
+
+class Years:
+    """The past years of ARCHIVE_PLACES by the hour, a file for a year. Fetched once, slowly, while the limit of Open-Meteo is free."""
+
+    def __init__(self, places, clock=time.time):
+        self.places, self.clock, self.failed = places, clock, {}
+
+    @staticmethod
+    def name(place, year):
+        return f"years/{place}/{year}.json.gz"
+
+    def wanted(self):
+        """[(place, year)] still to fetch; a year is final a week after its end."""
+        last = time.gmtime(self.clock() - 7 * DAY).tm_year - 1
+        found = [(p, y) for p in self.places for y in range(last, last - ARCHIVE_YEARS, -1) if not os.path.exists(os.path.join(DATA_DIR, self.name(p["id"], y)))]
+        return sorted(found, key=lambda x: self.failed.get((x[0]["id"], x[1]), 0))  # one that fails does not hold the others
+
+    def years(self, place):
+        folder = os.path.join(DATA_DIR, "years", place)
+        return sorted(int(f[:4]) for f in os.listdir(folder) if f.endswith(".json.gz")) if DATA_DIR and os.path.isdir(folder) else []
+
+    def step(self):
+        """Fetches one year. False = nothing is left or it is not the time."""
+        found = self.wanted()
+        if not found or HOSTS.used("open-meteo.com") > QUOTA_ARCHIVE:
+            return False
+        place, year = found[0]
+        self.failed[place["id"], year] = self.failed.get((place["id"], year), 0) + 1  # forgotten once the file is there
+        hourly = json.loads(http_get(archive_url(place, year), timeout=60))["hourly"]
+        if len(hourly["time"]) < 8760 or None in hourly["temperature_2m"]:
+            raise ValueError(f"{year} of {place['id']} is not complete")
+        keep(self.name(place["id"], year), {"place": place["id"], "year": year, "timezone": place["timezone"], "hourly": hourly})
+        return True
+
+    def run(self):
+        while True:
+            try:
+                pause = 60 if self.step() else 3600
+            except Exception as e:  # the archive must not stop the exporter
+                log(f"archive: {type(e).__name__}: {e}")
+                pause = 3600
+            time.sleep(pause)
+
+
+def archive_url(place, year):
+    return ARCHIVE_URL + "?" + urllib.parse.urlencode({
+        "latitude": place["latitude"], "longitude": place["longitude"], "timezone": place["timezone"], "wind_speed_unit": "ms",
+        "start_date": f"{year}-01-01", "end_date": f"{year}-12-31", "hourly": ",".join(ARCHIVE_HOURLY)})
 
 
 def average(values):
@@ -1454,8 +1553,7 @@ def lessons(forecasts, seen, station=""):
 
 
 def fetch_lessons(place, station):
-    return lessons(json.loads(http_get(past_forecasts_url(station, place["timezone"]), timeout=60)),
-                   PAST_METAR.get(station, place["timezone"]), station["id"])
+    return lessons(*PAST.get(station, place["timezone"]), station["id"])
 
 
 def own_forecast(learnt, models, daily):
@@ -1918,6 +2016,11 @@ def make_handler(poller, places=None):
                 body = places.history(place_id) if past else places.document(place_id, (query.get("for") or [""])[0])
                 self._send(503 if body is None else 200, body or '{"error":"no %s"}' % ("history" if past else "fresh forecast"),
                            "application/json; charset=utf-8")
+            elif self.path.split("?")[0] == "/api/archive":
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                body = archive_answer(places, *((query.get(k) or [""])[0] for k in ("place", "year", "station")))
+                self._send(404 if body is None else 200, json.dumps(body or {"error": "not in the archive"}, ensure_ascii=False, separators=(",", ":")),
+                           "application/json; charset=utf-8")
             elif self.path.startswith("/health"):
                 ok = poller.healthy()
                 self._send(200 if ok else 503, "ok\n" if ok else "forecast not read recently\n", "text/plain")
@@ -1946,13 +2049,27 @@ class Server(ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
+def archive_answer(places, place, year, station):
+    """What is kept: the years of the places, one year of a place or everything of an airport. None = there is no such thing."""
+    if not DATA_DIR:
+        return None
+    if station:
+        return read_kept(f"stations/{station}.json.gz") if station in {str(s["id"]) for s in places.stations} else None
+    if place:
+        return read_kept(Years.name(place, int(year))) if place in places.pollers and year.isdecimal() else None
+    return {"years": {p: Years([]).years(p) for p in places.pollers}}
+
+
 def main():
     poller = Poller()
     log(f"weather exporter {__version__}: {LOCATION_NAME} ({LATITUDE}, {LONGITUDE}), sources "
         + ", ".join(f"{s.name} every {s.interval}s" for s in poller.sources)
         + f", listening on {LISTEN_ADDRESS}:{PORT}")
     threading.Thread(target=poller.run, daemon=True).start()
-    Server((LISTEN_ADDRESS, PORT), make_handler(poller, Places(poller))).serve_forever()
+    places = Places(poller)
+    if DATA_DIR and ARCHIVE_PLACES:
+        threading.Thread(target=Years([p.place for k, p in places.pollers.items() if k in ARCHIVE_PLACES]).run, daemon=True).start()
+    Server((LISTEN_ADDRESS, PORT), make_handler(poller, places)).serve_forever()
 
 
 if __name__ == "__main__":

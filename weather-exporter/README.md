@@ -67,6 +67,8 @@ All settings are environment variables. They can also come from a JSON file name
 | `METEOALARM_COUNTRY` | `cyprus` | Country feed of MeteoAlarm (`feeds.meteoalarm.org/feeds/meteoalarm-legacy-atom-<country>`); `off` = none. |
 | `METEOALARM_AREAS` | empty (all) | Areas of that country to keep, comma-separated, as in the feed's `cap:areaDesc`. |
 | `FORECAST_SECONDS`, `AIR_QUALITY_SECONDS`, `METAR_SECONDS`, `OFFICIAL_SECONDS`, `WARNINGS_SECONDS` | `900`, `3600`, `1200`, `3600`, `900` | Poll interval of each source, seconds (minimum 60). |
+| `DATA_DIR` | empty | A folder for the [archive](#archive). Empty = nothing is written, the past days are asked again after every restart. |
+| `ARCHIVE_PLACES`, `ARCHIVE_YEARS` | empty, `2` | Ids of the places whose past years go to the archive, and how many full years. |
 | `IDLE_SECONDS` | `0` | Poll interval of the places nobody uses, see [Load on the sources](#load-on-the-sources); `0` = every place is polled at the normal pace. |
 | `SEA` | `false` | The place is on the coast: adds `sea` to `/api/weather` (Open-Meteo Marine). In `PLACES` it is `sea: true`. |
 | `STATIONS` | empty | Weather stations for `/api/weather`, see [JSON for apps](#json-for-apps). |
@@ -109,6 +111,18 @@ With `IDLE_SECONDS=86400` only the places with users are polled at the normal pa
 
 The main place follows the same rule. While nobody uses it, `weather_place_active` is 0 and its values are absent from
 `/metrics` between the polls; multiply an "old forecast" alert by it.
+
+## Archive
+
+With `DATA_DIR` the past is fetched once and then read from the files (gzip JSON):
+
+- `stations/<airport>.json.gz`: every METAR (`metar`, UTC time -> temperature and phenomena) and what the models promised a day before (`forecast`, local hour).
+  120 days the first time, then the last week once a day; nothing is thrown away. `own` and `rain_check` are computed from here, also when the sources are silent.
+- `years/<place>/<year>.json.gz`: `ARCHIVE_YEARS` full past years of `ARCHIVE_PLACES` by the hour from the [Open-Meteo archive](https://open-meteo.com/en/docs/historical-weather-api) (reanalysis, not
+  station readings): temperature, humidity, precipitation, weather code, clouds, wind and gusts. A year costs 26 calls, one is asked a minute and only while less than
+  30 % of the limit is used. A new year is added a week after its end.
+
+`GET /api/archive` lists the years of every place, `?place=<id>&year=<year>` returns a year, `?station=<id>` everything of an airport.
 
 ## Metrics
 
