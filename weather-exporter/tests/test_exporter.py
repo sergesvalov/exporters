@@ -829,8 +829,16 @@ class LessonsTest(unittest.TestCase):
         poller.sources[0].data = None
         self.assertIsNone(wx.Places.days_seen(places, "paphos"), "not read yet")
 
+    def test_an_hour_is_named_by_its_start(self):
+        raw = {"time": [0, 3600, 7200, 10800], "temperature_2m": [1, 2, 3, 4], "precipitation": [9, 0, 5, 0], "precipitation_probability": [90, 10, 80, 5],
+               "wind_gusts_10m": [7, 8, 20, 9], "weather_code": [61, 45, 63, 2]}
+        self.assertEqual(wx.hours_by_start(raw), {"time": [0, 3600, 7200], "temperature_2m": [1, 2, 3], "precipitation": [0, 5, 0], "precipitation_probability": [10, 80, 5],
+                                                  "wind_gusts_10m": [8, 20, 9], "weather_code": [45, 63, 2]}, "the rain stamped 02:00 fell from 01:00 to 02:00; fog is of the moment")
+        self.assertEqual(wx.hours_by_start({}), {})
+        self.assertIn("forecast_hours=%d" % (wx.FORECAST_HOURS + 1), wx.forecast_url())
+
     def test_hours_just_gone(self):
-        n = wx.PAST_HOURS + wx.FORECAST_HOURS
+        n = wx.PAST_HOURS + wx.FORECAST_HOURS + 1
         hourly = {"time": list(range(n)), "temperature_2m": [2] * 3 + [-4] * (n - 3), "precipitation": [0] * n, "snowfall": [0.5] * n, "snow_depth": [0.05] * n}
         data = wx.read_forecast(json.dumps({"hourly": hourly}))
         self.assertEqual((data["hourly"]["time"][0], len(data["hourly"]["snowfall"])), (wx.PAST_HOURS, wx.FORECAST_HOURS), "the first hour is still the current one")

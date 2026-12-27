@@ -244,6 +244,7 @@ match of Open-Meteo, each without its usual mistake of the last 30 days and weig
 past days it was checked on, `error` and `open_meteo` the mean mistakes for tomorrow in °C, both at the airport itself. Every day is checked only by
 what was known before it. `null` = no airport, fewer than 30 checked days, or not better than Open-Meteo by a tenth.
 
+An hour is named by its start: `time` 14:00 is 14:00-15:00. Open-Meteo stamps precipitation, its chance, snowfall and gusts with the end of the hour, so they are moved by one hour, in the metrics and in the history too.
 `snow_before` is the snow of the last 12 hours, cm, and `thaw_before` whether it was wet above zero in the last 18; `snowfall` of an hour and of a day is in cm, `snow_depth` in m.
 `snow_check` is the same as `rain_check` for days with 1 cm of snow or more, only when a model promises it; compared with SN, SG and PL in the METAR.
 

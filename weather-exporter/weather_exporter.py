@@ -53,7 +53,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
-__version__ = "1.21.1"
+__version__ = "1.22.0"
 
 
 def load_config(path):
@@ -507,10 +507,26 @@ DAILY = {"temperature_2m_max": "temperature_max", "temperature_2m_min": "tempera
 PAST_HOURS = 18  # the forecast also brings the hours just gone: did snow fall at night, did it thaw
 
 
+OF_THE_HOUR_BEFORE = ("precipitation", "precipitation_probability", "snowfall", "wind_gusts_10m")
+
+
+def hours_by_start(hourly):
+    """Open-Meteo stamps sums, chances and gusts with the end of their hour, here an hour is named by its start: 14:00 is
+    14:00-15:00. The code speaks of the hour before when it is precipitation, of the moment when it is sky or fog.
+    The last hour is left out: the values that belong to it are not there."""
+    if not hourly or not hourly.get("time"):
+        return hourly
+    out = {k: v[1:] if k in OF_THE_HOUR_BEFORE else v[:-1] for k, v in hourly.items()}
+    if "weather_code" in hourly:
+        codes = hourly["weather_code"]
+        out["weather_code"] = [after if after is None or after >= 51 or now is None or now >= 51 else now for now, after in zip(codes, codes[1:])]
+    return out
+
+
 def read_forecast(text):
     """The past hours apart: everybody else counts the hours from now."""
     data = json.loads(text)
-    hourly = data.get("hourly") or {}
+    hourly = data["hourly"] = hours_by_start(data.get("hourly") or {})
     gone = max(0, len(hourly.get("time") or []) - FORECAST_HOURS)
     if gone:
         data["past_hourly"] = {k: v[:gone] for k, v in hourly.items()}
@@ -1373,7 +1389,7 @@ def short_enough(body):
 def forecast_url(place=HOME):
     return FORECAST_URL + "?" + urllib.parse.urlencode({
         "latitude": place["latitude"], "longitude": place["longitude"], "timezone": place["timezone"], "wind_speed_unit": "ms",
-        "forecast_days": FORECAST_DAYS, "forecast_hours": FORECAST_HOURS, "past_hours": PAST_HOURS,
+        "forecast_days": FORECAST_DAYS, "forecast_hours": FORECAST_HOURS + 1, "past_hours": PAST_HOURS,
         "current": "temperature_2m,relative_humidity_2m,apparent_temperature,dew_point_2m,precipitation,weather_code,"
                    "cloud_cover,pressure_msl,wind_speed_10m,wind_direction_10m,wind_gusts_10m,uv_index,is_day",
         "hourly": ",".join(HOURLY),
@@ -2189,13 +2205,14 @@ HISTORY_AIR = {"european_aqi": "aqi", "dust": "dust"}
 def history_url(base, names, place=HOME):
     return base + "?" + urllib.parse.urlencode({
         "latitude": place["latitude"], "longitude": place["longitude"], "timezone": place["timezone"], "wind_speed_unit": "ms",
-        "past_days": HISTORY_DAYS, "forecast_days": 1, "hourly": ",".join(names)})
+        "past_days": HISTORY_DAYS, "forecast_days": 2, "hourly": ",".join(names)})
 
 
 def json_history(weather, air, now):
     """Hours that have already begun, oldest first; `air` may be None. `date` is the local date of the hour."""
     def rows(data, names):
         hourly = (data or {}).get("hourly") or {}
+        hourly = hours_by_start(hourly) if names is HISTORY else hourly
         found = json_rows(hourly, names, (data or {}).get("utc_offset_seconds"), "time")
         return [dict(row, date=when[:10]) for row, when in zip(found, hourly.get("time") or [])
                 if row["time"] is not None and row["time"] <= now]
