@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import tempfile
+import types
 import unittest
 import unittest.mock
 import urllib.error
@@ -819,6 +820,14 @@ class LessonsTest(unittest.TestCase):
         columns = {"time": ["2026-12-01", "2026-12-02"], **{f"snowfall_sum_{m}": [2, 0] for m in wx.COMPARED}}
         daily = [{"date": "2026-12-01", "snowfall": 1.5}, {"date": "2026-12-02", "snowfall": 0}]
         self.assertEqual(wx.own_forecast(found, {"daily": columns}, daily)["snow_check"], [{"date": "2026-12-01", "models": 4, "of": 4, "came": 15, "days": 15}])
+
+    def test_days_of_the_airport_are_given_to_the_reader(self):
+        lesson = {"station": "LCPH", "seen": {"2026-12-26": (5, 18, True, False)}}
+        poller = types.SimpleNamespace(lock=threading.Lock(), sources=[types.SimpleNamespace(name="lessons", data=lesson)])
+        places = types.SimpleNamespace(pollers={}, main=poller)
+        self.assertEqual(wx.Places.days_seen(places, "paphos"), {"station": "LCPH", "days": lesson["seen"]})
+        poller.sources[0].data = None
+        self.assertIsNone(wx.Places.days_seen(places, "paphos"), "not read yet")
 
     def test_hours_just_gone(self):
         n = wx.PAST_HOURS + wx.FORECAST_HOURS

@@ -53,7 +53,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
-__version__ = "1.20.0"
+__version__ = "1.21.0"
 
 
 def load_config(path):
@@ -2120,7 +2120,8 @@ def lessons(forecasts, seen, station=""):
 
 
 def fetch_lessons(place, station):
-    return lessons(*PAST.get(station, place["timezone"]), station["id"])
+    forecasts, seen = PAST.get(station, place["timezone"])
+    return {**lessons(forecasts, seen, station["id"]), "seen": seen}
 
 
 def own_forecast(learnt, models, daily):
@@ -2549,6 +2550,13 @@ class Places:
                  "near": kilometres(place, s) < STATION_RADIUS}
                 for s in self.stations if s["id"] in found and s.get("country", "") == country_of(place["id"])]
 
+    def days_seen(self, place_id):
+        """{station, days: {date: [lowest, highest, rain or snow, snow]}} of the airport nearby; None = no airport or not read yet."""
+        poller = self.pollers.get(place_id, self.main)
+        with poller.lock:
+            found = next((s.data for s in poller.sources if s.name == "lessons"), None)
+        return {"station": found["station"], "days": found["seen"]} if found else None
+
     def history(self, place_id=""):
         """The last days of a place by the hour, or None when the source does not answer."""
         poller = self.pollers.get(place_id, self.main)
@@ -2588,6 +2596,11 @@ def make_handler(poller, places=None, radar=None):
                 query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
                 body = archive_answer(places, *((query.get(k) or [""])[0] for k in ("place", "year", "station")))
                 self._send(404 if body is None else 200, json.dumps(body or {"error": "not in the archive"}, ensure_ascii=False, separators=(",", ":")),
+                           "application/json; charset=utf-8")
+            elif self.path.split("?")[0] == "/api/days":
+                place_id = (urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("place") or [""])[0]
+                body = places.days_seen(place_id) if places.known(place_id) else None
+                self._send(404 if body is None else 200, json.dumps(body or {"error": "no airport here"}, separators=(",", ":")),
                            "application/json; charset=utf-8")
             elif self.path.split("?")[0] == "/api/radar":
                 place_id = (urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("place") or [""])[0]

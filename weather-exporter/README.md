@@ -123,6 +123,8 @@ With `DATA_DIR` the past is fetched once and then read from the files (gzip JSON
   station readings): temperature, humidity, precipitation, weather code, clouds, wind and gusts. A year costs 26 calls, one is asked a minute and only while less than
   30 % of the limit is used. A new year is added a week after its end.
 
+`GET /api/days?place=<id>` returns what the airport nearby saw on each of the last 120 days: `[lowest, highest, rain or snow, snow]`; 404 = no airport or not read yet.
+
 `GET /api/archive` lists the years of every place, `?place=<id>&year=<year>` returns a year, `?station=<id>` everything of an airport.
 
 ## Rain radar
