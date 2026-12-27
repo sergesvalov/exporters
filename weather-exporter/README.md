@@ -69,6 +69,7 @@ All settings are environment variables. They can also come from a JSON file name
 | `FORECAST_SECONDS`, `AIR_QUALITY_SECONDS`, `METAR_SECONDS`, `OFFICIAL_SECONDS`, `WARNINGS_SECONDS` | `900`, `3600`, `1200`, `3600`, `900` | Poll interval of each source, seconds (minimum 60). |
 | `DATA_DIR` | empty | A folder for the [archive](#archive). Empty = nothing is written, the past days are asked again after every restart. |
 | `ARCHIVE_PLACES`, `ARCHIVE_YEARS` | empty, `2` | Ids of the places whose past years go to the archive, and how many full years. |
+| `RADAR` | `false` | Follow the rain over Cyprus by its two [radars](#rain-radar). Needs `DATA_DIR`. |
 | `IDLE_SECONDS` | `0` | Poll interval of the places nobody uses, see [Load on the sources](#load-on-the-sources); `0` = every place is polled at the normal pace. |
 | `SEA` | `false` | The place is on the coast: adds `sea` to `/api/weather` (Open-Meteo Marine). In `PLACES` it is `sea: true`. |
 | `STATIONS` | empty | Weather stations for `/api/weather`, see [JSON for apps](#json-for-apps). |
@@ -123,6 +124,20 @@ With `DATA_DIR` the past is fetched once and then read from the files (gzip JSON
   30 % of the limit is used. A new year is added a week after its end.
 
 `GET /api/archive` lists the years of every place, `?place=<id>&year=<year>` returns a year, `?station=<id>` everything of an airport.
+
+## Rain radar
+
+With `RADAR=true` the exporter reads the two radars of the [Department of Meteorology of Cyprus](https://wis2-gdc.weather.gc.ca/collections/wis2-discovery-metadata/items/urn:wmo:md:cy-dom:weather.radar)
+(Nata near Paphos, Rizoelia near Larnaca), open data of the WMO (WIS2), marked experimental; name the producer when you show them.
+
+- New files are announced by the public MQTT brokers of the WMO, about a minute before they can be read, so a file is asked for several times.
+- Of a file of 30-50 MB one sweep (1.4 degrees) is read with range requests, less than a megabyte. HDF5 is read by a small reader of our own: only what these files use.
+- A picture becomes a grid of 2 km. Two of them about 20 minutes apart give the motion of the rain, and that the arrival at every place and airport of Cyprus within 90 minutes.
+- Every picture is read while it rains within 120 km, otherwise one in 15 minutes.
+
+Expectations and grids are kept in `DATA_DIR/radar` for 120 days. `GET /api/radar` returns the last state and `check`, the expectations against the METAR of the airports
+(`moving_here`: rain within an hour by its motion; `or_near`: the same or rain within 30 km): `warnings`, `right`, `rains`, `caught`, `minutes_ahead`.
+`?place=<id>` returns one place: `time`, `dbz`, `minutes` (0 = it rains, null = not expected), `nearest_km`. Metrics: `weather_radar_last_picture_timestamp_seconds{radar}`, `weather_radar_errors_total{radar}`.
 
 ## Metrics
 

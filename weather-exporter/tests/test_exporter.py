@@ -1,3 +1,4 @@
+import base64
 import gzip
 import json
 import os
@@ -12,7 +13,7 @@ import urllib.request
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
-from io import StringIO
+from io import BytesIO, StringIO
 
 # The module reads its settings at import: start from a clean environment.
 for _name in list(os.environ):
@@ -1070,6 +1071,137 @@ class StationsTest(unittest.TestCase):
             doc = json.loads(places.document("paphos"))
         self.assertEqual([(s["id"], s["near"]) for s in doc["stations"]], [("LCPH", True), ("LCLK", False)], "a station of another country tells nothing")
         self.assertIsNotNone(doc["stations"][0]["temperature"])
+
+
+class RadarTest(unittest.TestCase):
+    """sample_radar.json.gz: the parts of a real file (Nata, 2026-12-27 17:32 UTC, a storm over the airport of Paphos) that the exporter reads, in steps of 3 dB."""
+    LCPH = {"id": "LCPH", "latitude": 34.715, "longitude": 32.479}
+    LCLK = {"id": "LCLK", "latitude": 34.874, "longitude": 33.617}
+
+    @classmethod
+    def setUpClass(cls):
+        with gzip.open(os.path.join(HERE, "sample_radar.json.gz"), "rt") as f:
+            cls.parts = {int(k): base64.b64decode(v) for k, v in json.load(f).items()}
+        cls.samples = wx.radar_samples()
+
+    def read(self, offset, size):
+        return self.parts[offset][:size]
+
+    @staticmethod
+    def grid(row, col, dbz=35, size=8):
+        out = bytearray(wx.RADAR_SIDE ** 2)
+        for r in range(size):
+            for c in range(size - r // 2):
+                out[(row + r) * wx.RADAR_SIDE + col + c] = dbz
+        return bytes(out)
+
+    def test_real_picture(self):
+        grid = wx.read_radar(self.read, self.samples)
+        dbz, minutes, near = wx.rain_arrival(grid, None, wx.radar_place(wx.RADARS["PFO"], self.LCPH))
+        self.assertGreater(dbz, 25)
+        self.assertEqual((minutes, near < 5), (0, True))
+        limassol = wx.radar_place(wx.RADARS["PFO"], {"latitude": 34.6786, "longitude": 33.0413})
+        self.assertIsNone(wx.rain_arrival(grid, None, limassol)[1], "it was dry there")
+
+    def test_another_file_is_refused(self):
+        with self.assertRaises(ValueError):
+            wx.read_radar(lambda o, n: b"<html>".ljust(n), self.samples)
+
+    def test_motion_and_arrival(self):
+        before, after = self.grid(60, 20), self.grid(58, 26)  # in 20 minutes 12 km to the east and 4 km to the north
+        motion = wx.rain_motion(before, after, 1200)
+        self.assertEqual(motion, (36.0, 12.0))
+        self.assertIsNone(wx.rain_motion(before, self.grid(5, 100), 1200), "another rain")
+        self.assertIsNone(wx.rain_motion(self.grid(60, 20, size=3), after, 1200), "too little to follow")
+        dbz, minutes, near = wx.rain_arrival(after, motion, (54.5, 45.5))
+        self.assertEqual(dbz, 0)
+        self.assertTrue(35 <= minutes <= 60, minutes)
+        self.assertTrue(20 <= near <= 32, near)
+        self.assertIsNone(wx.rain_arrival(after, motion, (90, 45))[1], "it passes by")
+        self.assertIsNone(wx.rain_arrival(bytes(wx.RADAR_SIDE ** 2), None, (60, 60))[2])
+
+    def test_what_is_read_and_kept(self):
+        now, grids = [NOW], [self.grid(60, 20), self.grid(58, 26), bytes(wx.RADAR_SIDE ** 2)]
+
+        def name(at, radar="PFO"):
+            return f"LONGRANGE_{radar}_{time.strftime('%Y%m%d%H%M%S', time.gmtime(at))}_00.h5"
+
+        with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.object(wx, "DATA_DIR", folder), \
+                unittest.mock.patch.object(wx, "read_radar", lambda read, samples: grids.pop(0)):
+            radar = wx.Radar([self.LCPH, self.LCLK], lambda: now[0], lambda url: None)
+            self.assertEqual([list(radar.points[r]) for r in ("PFO", "LCA")], [["LCPH"], ["LCLK"]], "every point has its nearest radar")
+            self.assertFalse(radar.take(name(NOW - 7200)), "too old")
+            self.assertTrue(radar.take(name(NOW - 1200)))
+            self.assertFalse(radar.take(name(NOW - 1200)), "another broker tells the same")
+            self.assertTrue(radar.take(name(NOW)), "it rains: every picture is read")
+            now[0] += 600
+            self.assertTrue(radar.take(name(NOW + 600)))
+            now[0] += 600
+            self.assertFalse(radar.take(name(NOW + 1200)), "it is dry around: one in a quarter of an hour is enough")
+            rows = list(radar.rows("PFO"))
+            self.assertEqual([r[1] for r in rows], [None, [36.0, 12.0], None])
+            self.assertEqual(radar.document()["radars"]["PFO"]["wet_cells"], 0)
+            self.assertIn('weather_radar_last_picture_timestamp_seconds{radar="PFO"}', radar.metrics())
+            now[0] += 200 * wx.DAY
+            radar.forget("PFO")
+            self.assertEqual(list(radar.rows("PFO")), [])
+
+    def test_file_that_is_not_there_yet(self):
+        now, asked = [NOW], []
+        name = f"LONGRANGE_PFO_{time.strftime('%Y%m%d%H%M%S', time.gmtime(NOW - 200))}_00.h5"
+        radar = wx.Radar([self.LCPH], lambda: now[0])
+
+        def take(file):
+            asked.append(now[0] - NOW)
+            if now[0] < NOW + 100:
+                raise OSError("404")
+        with unittest.mock.patch.object(radar, "take", take):
+            for now[0] in range(NOW, NOW + 1000, 20):
+                radar.step(name if now[0] % 100 == 0 else None)
+            self.assertEqual(asked, [0, 60, 120], "asked again with pauses, and no more once it is read")
+            self.assertEqual(radar.errors["PFO"], 0)
+
+    def test_place(self):
+        radar = wx.Radar([self.LCPH], lambda: NOW)
+        self.assertIsNone(radar.place("LCPH"), "no picture yet")
+        with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.object(wx, "DATA_DIR", folder):
+            radar.add("PFO", NOW, self.grid(58, 26))
+        self.assertEqual(sorted(radar.place("LCPH")), ["dbz", "minutes", "nearest_km", "time"])
+        self.assertIsNone(radar.place("moscow"))
+
+    def test_score(self):
+        report = [(i * 1800, False) for i in range(8)] + [(8 * 1800, True), (9 * 1800, True)] + [(i * 1800, False) for i in range(10, 40)]
+        looks = [(t, None) for t in range(0, 39 * 1800, 600)]
+        self.assertEqual(wx.radar_score(looks, report)["rains"], 1)
+        early = [(t, 40 if t == 12000 else 80 if t == 11400 else None) for t, _ in looks]
+        s = wx.radar_score(early, report)
+        self.assertEqual((s["warnings"], s["right"], s["caught"], s["minutes_ahead"]), (1, 1, 1, 40), "80 minutes is no warning yet")
+        wrong = [(t, 40 if 30000 <= t < 33000 else None) for t, _ in looks]
+        s = wx.radar_score(wrong, report)
+        self.assertEqual((s["warnings"], s["right"], s["rains"], s["caught"]), (1, 0, 1, 0), "one warning, however often it is repeated")
+        self.assertIsNone(wx.radar_score([], report))
+
+    def test_broker(self):
+        sent = wx.mqtt_packet(0x30, b"x" * 300)
+        self.assertEqual(wx.read_mqtt(BytesIO(sent)), (0x30, b"x" * 300))
+        with self.assertRaises(ConnectionError):
+            wx.read_mqtt(BytesIO(sent[:50]))
+
+    def test_only_parts_of_the_file_are_asked(self):
+        asked = []
+
+        class Part(wx.RemoteFile):
+            def fetch(self, start, end):
+                asked.append((start, end))
+                return bytes(range(256)) * ((end - start) // 256)
+
+        f = Part("https://example.org/x")
+        self.assertEqual(f(65530, 10), bytes([250, 251, 252, 253, 254, 255, 0, 1, 2, 3]))
+        f(100, 5)
+        self.assertEqual(asked, [(0, 131072)])
+        with self.assertRaises(ValueError):
+            f(0, 50_000_000)
+
 
 if __name__ == "__main__":
     unittest.main()

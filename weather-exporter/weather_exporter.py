@@ -26,6 +26,8 @@ AIR_STATION, METEOALARM_COUNTRY, METEOALARM_AREAS, AIR_QUALITY, <SOURCE>_SECONDS
 source off. Each may also come from a JSON file named by CONFIG_FILE (keys in lower case); the
 environment wins.
 """
+import base64
+import bisect
 import csv
 import io
 import gzip
@@ -34,18 +36,24 @@ import json
 import math
 import os
 import re
+import select
+import socket
+import ssl
+import struct
 import sys
 import threading
 import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+import zlib
+from array import array
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
-__version__ = "1.17.0"
+__version__ = "1.18.0"
 
 
 def load_config(path):
@@ -124,6 +132,7 @@ INTERVALS = {  # seconds between polls of each source (minimum 60)
 DATA_DIR = optional(setting("DATA_DIR", "data_dir", ""))  # where the archive is kept; empty = nothing is written
 ARCHIVE_PLACES = as_list(setting("ARCHIVE_PLACES", "archive_places", []))  # ids of the places whose past years are fetched into DATA_DIR
 ARCHIVE_YEARS = int(setting("ARCHIVE_YEARS", "archive_years", 2))
+RADAR = as_bool(setting("RADAR", "radar", "false"))  # follow the rain over Cyprus by its two radars; needs DATA_DIR
 API_CACHE_SECONDS = 30  # /api/weather is rebuilt at most this often, however many clients ask
 HISTORY_CACHE_SECONDS = 600  # /api/history asks the source at most this often per place
 HISTORY_DAYS = 7  # full days before today in /api/history
@@ -143,6 +152,7 @@ LIMITS = {  # what a service allows an address, (seconds, amount); a request for
     "open-meteo.com": ((MINUTE, 600), (HOUR, 5000), (DAY, 10000)),
     "aviationweather.gov": ((MINUTE, 100), (DAY, 5000)),  # no daily limit is stated
     "api.mymemory.translated.net": ((DAY, 5000),),  # characters
+    "agromet.dom.org.cy": ((MINUTE, 60), (DAY, 4000)),  # parts of the radar files; no limit is stated
     "thredds.silam.fmi.fi": ((5 * MINUTE, 600), (DAY, 1000)),
 }
 OWN_LIMIT = ((MINUTE, 60), (DAY, 1000))  # our own ceiling where the service states none
@@ -1502,6 +1512,487 @@ class Years:
             time.sleep(pause)
 
 
+# --- Rain radar ------------------------------------------------------------------------------
+# Two radars of the Department of Meteorology of Cyprus, open data of the WMO (WIS2), "experimental". The names of new files come
+# from the public MQTT brokers of the WMO; of a file of 30-50 MB only one sweep is read, about half a megabyte.
+RADARS = {"PFO": {"latitude": 34.77085, "longitude": 32.54716}, "LCA": {"latitude": 34.93654, "longitude": 33.56654}}
+RADAR_HOST = "agromet.dom.org.cy"
+RADAR_URL = f"https://{RADAR_HOST}/uploads/radars/{{}}"
+RADAR_FILE = re.compile(r"LONGRANGE_(" + "|".join(RADARS) + r")_(\d{14})_\d+\.h5")
+RADAR_BROKERS = ("globalbroker.meteo.fr", "globalbroker.inmet.gov.br", "wis2globalbroker.nws.noaa.gov")
+RADAR_TOPICS = [f"{k}/a/wis2/cy-dom/data/core/weather/experimental/surface-based-observations/radar" for k in ("cache", "origin")]
+RADAR_SWEEP = "scan1"  # 1.4 degrees: above the hills and the interference of the lowest sweep, 1-3 km high where it matters
+RADAR_BLOCK = 1 << 16  # bytes read at once
+RADAR_REACH = 120  # km around the radar
+RADAR_CELL = 2  # km
+RADAR_SIDE = 2 * RADAR_REACH // RADAR_CELL  # cells
+RADAR_WET = 20  # dBZ, about half a millimetre an hour
+RADAR_FEW = 15  # wet cells: fewer are no rain to follow
+RADAR_QUIET_SECONDS = 900  # without rain around one picture in this time is enough
+RADAR_RETRIES = (45, 60, 90, 120, 180)  # seconds: a picture is announced before its file is in place
+RADAR_LATE = 3600  # an older picture says nothing about now
+RADAR_AHEAD = 90  # minutes
+RADAR_FASTEST = 110  # km/h
+RADAR_ALIKE = 0.35  # share of the rain that must be found again in the next picture
+RADAR_KEEP_DAYS = 120
+RADAR_PROMISE = 60  # minutes: a warning is given when the rain is nearer than this
+RADAR_NEAR = 30  # km: the cautious rule also counts rain this near, wherever it goes
+RADAR_GRACE = 30  # minutes: the airport reports only twice an hour
+
+
+class Hdf5:
+    """Just enough of HDF5 (superblock 0, old groups, one gzip chunk) for the radar files. `read(offset, size)` gives the bytes."""
+
+    def __init__(self, read):
+        self.read = read
+        head = read(0, 96)
+        if head[:9] != b"\x89HDF\r\n\x1a\n\0" or head[13:15] != b"\x08\x08":
+            raise ValueError("another kind of HDF5")
+        self.root = struct.unpack_from("<Q", head, 64)[0]
+
+    def messages(self, address):
+        """[(type, body)] of an object header."""
+        version, _, _, _, size = struct.unpack("<BBHII", self.read(address, 12))
+        if version != 1:
+            raise ValueError("another kind of HDF5 object")
+        out, blocks = [], [(address + 16, size)]
+        while blocks and len(out) < 1000:
+            data, at = self.read(*blocks.pop(0)), 0
+            while at + 8 <= len(data):
+                kind, length = struct.unpack_from("<HH", data, at)
+                body = data[at + 8:at + 8 + length]
+                if kind == 0x10:
+                    blocks.append(struct.unpack_from("<QQ", body))
+                out.append((kind, body))
+                at += 8 + length
+        return out
+
+    def message(self, address, kind):
+        found = [body for k, body in self.messages(address) if k == kind]
+        if not found:
+            raise ValueError(f"no message {kind} in the HDF5 object")
+        return found[0]
+
+    def leaves(self, tree, key):
+        """Addresses under a B-tree whose keys take `key` bytes."""
+        signature, _, level, count = struct.unpack("<4sBBH", self.read(tree, 8))
+        if signature != b"TREE" or level > 8:
+            raise ValueError("broken HDF5 tree")
+        data = self.read(tree + 24, count * (key + 8))
+        children = [struct.unpack_from("<Q", data, i * (key + 8) + key)[0] for i in range(count)]
+        return [x for c in children for x in self.leaves(c, key)] if level else children
+
+    def find(self, path):
+        """Address of the object header."""
+        address = self.root
+        for name in path.split("/"):
+            tree, heap = struct.unpack_from("<QQ", self.message(address, 0x11))
+            names = struct.unpack("<Q", self.read(heap + 24, 8))[0]
+            for leaf in self.leaves(tree, 8):
+                count = struct.unpack("<H", self.read(leaf + 6, 2))[0]
+                data = self.read(leaf + 8, count * 40)
+                found = [h for n, h in (struct.unpack_from("<QQ", data, i * 40) for i in range(count))
+                         if self.read(names + n, len(name) + 1) == name.encode() + b"\0"]
+                if found:
+                    address = found[0]
+                    break
+            else:
+                raise ValueError(f"no {path} in the file")
+        return address
+
+    def attributes(self, address, wanted):
+        """Numbers and texts with these names; other kinds are left out."""
+        out = {}
+        for kind, body in self.messages(address):
+            if kind != 0x0C:
+                continue
+            version, _, *sizes = struct.unpack_from("<BBHHH", body)
+            at, parts = 9 if version == 3 else 8, []
+            for size in sizes:
+                parts.append(body[at:at + size])
+                at += -(-size // 8) * 8 if version == 1 else size
+            name = parts[0].rstrip(b"\0").decode()
+            if name not in wanted:
+                continue
+            kind, size = parts[1][0] & 15, struct.unpack_from("<I", parts[1], 4)[0]
+            value = body[at:at + size]
+            code = {(0, 1): "<B", (0, 2): "<H", (0, 4): "<I", (0, 8): "<Q", (1, 4): "<f", (1, 8): "<d"}.get((kind, size))
+            if code and len(value) == size:
+                out[name] = struct.unpack(code, value)[0]
+            elif kind == 9 and size == 16:
+                out[name] = self.text(*struct.unpack("<IQI", value))
+        return out
+
+    def text(self, length, heap, index):
+        """A text of variable length: they are kept apart, in a "global heap"."""
+        head = self.read(heap, 16)
+        size = struct.unpack_from("<Q", head, 8)[0]
+        if head[:4] != b"GCOL" or size > 1 << 16:
+            raise ValueError("broken HDF5 heap")
+        data, at = self.read(heap, size), 16
+        while at + 16 <= size:
+            number, _, _, room = struct.unpack_from("<HHIQ", data, at)
+            if number == index:
+                return data[at + 16:at + 16 + length].rstrip(b"\0").decode("utf-8", "replace")
+            if not number:
+                break
+            at += 16 + -(-room // 8) * 8
+        return ""
+
+    def data(self, address):
+        """The bytes of a dataset kept in one gzip chunk, as the radar files have them."""
+        layout, filters = self.message(address, 0x08), self.message(address, 0x0B)
+        if layout[:2] != b"\x03\x02" or filters[1] != 1 or struct.unpack_from("<H", filters, 8 if filters[0] == 1 else 2)[0] != 1:
+            raise ValueError("another layout of HDF5 data")
+        tree = struct.unpack_from("<Q", layout, 3)[0]
+        key = 8 + 8 * layout[2]
+        chunks = self.leaves(tree, key)
+        if len(chunks) != 1:
+            raise ValueError("HDF5 data in several chunks")
+        return zlib.decompress(self.read(chunks[0], struct.unpack("<I", self.read(tree + 24, 4))[0]))
+
+
+class RemoteFile:
+    """Parts of a file on the server; blocks once read are remembered."""
+
+    def __init__(self, url):
+        self.url, self.blocks = url, {}
+
+    def __call__(self, offset, size):
+        first, last = offset // RADAR_BLOCK, (offset + max(size, 1) - 1) // RADAR_BLOCK
+        if last - first > 64:
+            raise ValueError("too much is asked of the radar file")
+        missing = [b for b in range(first, last + 1) if b not in self.blocks]
+        if missing:
+            data = self.fetch(missing[0] * RADAR_BLOCK, (missing[-1] + 1) * RADAR_BLOCK)
+            for i, b in enumerate(range(missing[0], missing[-1] + 1)):
+                self.blocks[b] = data[i * RADAR_BLOCK:(i + 1) * RADAR_BLOCK]
+        at = offset - first * RADAR_BLOCK
+        return b"".join(self.blocks[b] for b in range(first, last + 1))[at:at + size]
+
+    def fetch(self, start, end):
+        HOSTS.ask(urllib.parse.urlsplit(self.url).netloc, self.url)
+        req = urllib.request.Request(self.url, headers={"User-Agent": f"weather-exporter/{__version__} (+https://github.com/sergesvalov/exporters)",
+                                                        "Range": f"bytes={start}-{end - 1}"})
+        with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
+            if resp.status != 206:
+                raise ValueError("the server gives only the whole radar file")
+            return resp.read(end - start)
+
+
+def radar_samples():
+    """For every cell 4 x 4 points: (degree of the azimuth, distance in units of 100 m), 16 in a row for a cell."""
+    degrees, distances = array("H"), array("H")
+    for i in range(RADAR_SIDE * RADAR_SIDE):
+        row, col = divmod(i, RADAR_SIDE)
+        for k in range(16):
+            x = (col + (k % 4 + 0.5) / 4) * RADAR_CELL - RADAR_REACH
+            y = RADAR_REACH - (row + (k // 4 + 0.5) / 4) * RADAR_CELL
+            degrees.append(int(math.degrees(math.atan2(x, y)) % 360) % 360)
+            distances.append(int(math.hypot(x, y) * 10))
+    return degrees, distances
+
+
+def read_radar(read, samples):
+    """One picture: a byte for a cell of RADAR_CELL km, row by row from the north-west; dBZ, 0 = no rain."""
+    f = Hdf5(read)
+    sweep = f.attributes(f.find(RADAR_SWEEP + "/how"), ("range_step", "range_start", "bin_count"))
+    moment = f.find(RADAR_SWEEP + "/moment_0")
+    about = f.attributes(moment, ("moment", "format", "dyn_range_min", "dyn_range_max"))
+    if about.get("moment") != "Zh" or about.get("format") != "UV16" or abs(sweep["range_step"] - 100) > 0.1 or sweep.get("range_start"):
+        raise ValueError("another kind of radar picture")
+    values, bins = array("H", f.data(moment)), int(sweep["bin_count"])
+    if sys.byteorder == "big":
+        values.byteswap()
+    header, rays = f.data(f.find(RADAR_SWEEP + "/ray_header")), len(values) // bins
+    azimuths = [struct.unpack_from("<d", header, i * (len(header) // rays))[0] for i in range(rays)]  # azimuth_start is the first field
+    row_of = {int(a + 0.5) % 360: i * bins for i, a in enumerate(azimuths)}  # every sweep starts at its own azimuth
+    if len(row_of) < 350 or bins < RADAR_REACH * 10:
+        raise ValueError("the radar picture is not complete")
+    rows = [row_of.get(d, row_of.get((d + 1) % 360, row_of.get((d - 1) % 360))) for d in range(360)]
+    if None in rows:
+        raise ValueError("the radar picture has a gap")
+    low, step = about["dyn_range_min"], (about["dyn_range_max"] - about["dyn_range_min"]) / 65535
+    out, (degrees, distances) = bytearray(RADAR_SIDE * RADAR_SIDE), samples
+    for i in range(len(out)):
+        found = [v for k in range(i * 16, i * 16 + 16) if (distances[k] < RADAR_REACH * 10) and (v := values[rows[degrees[k]] + distances[k]])]
+        if len(found) >= 6:  # single specks are birds, ships and noise; the upper quarter, as the edges of a shower are weak
+            out[i] = max(0, min(99, round(low + step * sorted(found)[len(found) * 3 // 4])))
+    return bytes(out)
+
+
+def wet_cells(grid):
+    return {divmod(i, RADAR_SIDE) for i, v in enumerate(grid) if v >= RADAR_WET}
+
+
+def rain_motion(before, after, seconds):
+    """(km/h to the east, km/h to the north) between two pictures, None when the rain cannot be recognised."""
+    old, new = sorted(wet_cells(before)), wet_cells(after)
+    if len(old) < RADAR_FEW or len(new) < RADAR_FEW or seconds <= 0:
+        return None
+    old = old[::len(old) // 600 + 1]
+    far = int(RADAR_FASTEST * seconds / 3600 / RADAR_CELL)
+    share, _, row, col = max((sum((r + dr, c + dc) in new for r, c in old) / len(old), -dr * dr - dc * dc, dr, dc)
+                             for dr in range(-far, far + 1) for dc in range(-far, far + 1) if dr * dr + dc * dc <= far * far)
+    speed = RADAR_CELL * 3600 / seconds
+    return (round(col * speed, 1), round(-row * speed, 1)) if share >= RADAR_ALIKE else None
+
+
+def radar_place(radar, point):
+    """(row, column) in the picture, may be fractional."""
+    x = (point["longitude"] - radar["longitude"]) * 111.32 * math.cos(math.radians((radar["latitude"] + point["latitude"]) / 2))
+    y = (point["latitude"] - radar["latitude"]) * 110.95
+    return (RADAR_REACH - y) / RADAR_CELL, (x + RADAR_REACH) / RADAR_CELL
+
+
+def rain_arrival(grid, motion, where):
+    """(strongest echo over the point now, minutes until the rain is there: 0 = already, None = not expected, km to the nearest rain or None)."""
+    def around(row, col):
+        cells = [(int(row) + r, int(col) + c) for r in (-1, 0, 1) for c in (-1, 0, 1)]
+        return [grid[r * RADAR_SIDE + c] for r, c in cells if 0 <= r < RADAR_SIDE and 0 <= c < RADAR_SIDE]
+
+    now = max(around(*where), default=0)
+    # three wet cells together, not a speck
+    near = sorted(math.hypot(r + 0.5 - where[0], c + 0.5 - where[1]) * RADAR_CELL for r, c in wet_cells(grid))[2:3]
+    near = round(near[0]) if near else None
+    for minutes in range(0, RADAR_AHEAD + 1 if motion else 1, 5):
+        east, north = motion or (0, 0)
+        # what will be here in `minutes` is now that far upwind
+        if sum(v >= RADAR_WET for v in around(where[0] + north * minutes / 60 / RADAR_CELL, where[1] - east * minutes / 60 / RADAR_CELL)) >= 3:
+            return now, minutes, near
+    return now, None, near
+
+
+def mqtt_text(value):
+    return struct.pack(">H", len(value)) + value.encode()
+
+
+def mqtt_packet(kind, body):
+    size, length = b"", len(body)
+    while True:
+        length, low = divmod(length, 128)
+        size += bytes([low | (128 if length else 0)])
+        if not length:
+            return bytes([kind]) + size + body
+
+
+def read_mqtt(stream):
+    """(type byte, body) of the next packet."""
+    def exactly(n):
+        data = stream.read(n)
+        if len(data) < n:
+            raise ConnectionError("the broker hung up")
+        return data
+
+    kind, size = exactly(1)[0], 0
+    for i in range(4):
+        low = exactly(1)[0]
+        size |= (low & 127) << 7 * i
+        if low < 128:
+            break
+    if size > 1 << 20:
+        raise ValueError("the broker sent too much")
+    return kind, exactly(size)
+
+
+def radar_news(host, clock=time.time, silence=2700):
+    """Names of new radar files, as the broker tells them, and None every now and then. Ends with an exception when the connection breaks or is silent for long."""
+    with socket.create_connection((host, 8883), timeout=30) as raw, ssl.create_default_context().wrap_socket(raw, server_hostname=host) as sock:
+        stream = sock.makefile("rb")
+        # everyone/everyone is the public account of the WMO brokers
+        sock.sendall(mqtt_packet(0x10, mqtt_text("MQTT") + b"\x04\xc2\0\x3c" + mqtt_text("weather-" + os.urandom(6).hex()) + mqtt_text("everyone") * 2))
+        kind, body = read_mqtt(stream)
+        if kind != 0x20 or body[1]:
+            raise ConnectionError("the broker refused")
+        sock.sendall(mqtt_packet(0x82, b"\0\1" + b"".join(mqtt_text(t) + b"\0" for t in RADAR_TOPICS)))
+        heard, asked = clock(), clock()
+        while clock() - heard < silence:
+            if select.select([sock], [], [], 0 if sock.pending() else 20)[0] or sock.pending():
+                kind, body = read_mqtt(stream)
+                if kind >> 4 == 3:
+                    found = RADAR_FILE.search(body.decode("utf-8", "replace"))
+                    if found:
+                        heard = clock()
+                        yield found.group(0)
+            else:
+                yield None
+            if clock() - asked > 25:
+                sock.sendall(b"\xc0\0")
+                asked = clock()
+        raise TimeoutError("no radar pictures for long")
+
+
+class Radar:
+    """Follows the rain over Cyprus. Nothing is told to anybody yet: the expectations are kept in DATA_DIR and compared with the airports."""
+
+    def __init__(self, points, clock=time.time, open_file=RemoteFile):
+        self.clock, self.open_file, self.lock, self.samples = clock, open_file, threading.Lock(), None
+        self.last, self.frames, self.state, self.errors = {}, {r: [] for r in RADARS}, {}, {r: 0 for r in RADARS}
+        self.waiting = {}  # name of a file -> [when to ask, attempts made]
+        self.points = {r: {} for r in RADARS}
+        for p in points:
+            radar = min(RADARS, key=lambda r: kilometres(RADARS[r], p))
+            if kilometres(RADARS[radar], p) <= RADAR_REACH - 20:
+                self.points[radar][str(p["id"])] = radar_place(RADARS[radar], p)
+
+    def wanted(self, radar, at):
+        now, last = self.clock(), self.last.get(radar, 0)
+        if at <= last or now - at > RADAR_LATE or at - now > 600:
+            return False
+        rain = self.frames[radar] and len(wet_cells(self.frames[radar][-1][1])) >= RADAR_FEW
+        return bool(rain) or at - last >= RADAR_QUIET_SECONDS
+
+    def take(self, name):
+        """Reads the file when it is worth it. True = it was read."""
+        found = RADAR_FILE.fullmatch(name)
+        radar, at = found.group(1), datetime.strptime(found.group(2), "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc).timestamp()
+        if not self.wanted(radar, at):
+            return False
+        self.samples = self.samples or radar_samples()
+        self.add(radar, at, read_radar(self.open_file(RADAR_URL.format(name)), self.samples))
+        self.last[radar] = at
+        return True
+
+    def step(self, name=None):
+        """Remembers a new name and reads the files whose time has come."""
+        now = self.clock()
+        if name:
+            self.waiting.setdefault(name, [now, 0])  # several brokers tell the same
+        for file, task in sorted(self.waiting.items(), key=lambda x: x[0][-20:]):
+            if task[0] > now:
+                continue
+            try:
+                self.take(file)
+            except Exception as e:  # not there yet, or not whole
+                if task[1] < len(RADAR_RETRIES):
+                    task[0], task[1] = now + RADAR_RETRIES[task[1]], task[1] + 1
+                    continue
+                self.errors[RADAR_FILE.fullmatch(file).group(1)] += 1
+                log(f"radar {file}: {type(e).__name__}: {e}")
+            task[0] = math.inf  # done; remembered, as it is announced again and again
+        self.waiting = dict(list(self.waiting.items())[-50:])
+
+    def add(self, radar, at, grid):
+        kept = [f for f in self.frames[radar] if at - f[0] <= 2400]
+        older = [f for f in kept if at - f[0] >= 480]
+        before = min(older, key=lambda f: abs(at - f[0] - 1200), default=None)  # twenty minutes show the motion best
+        motion = rain_motion(before[1], grid, at - before[0]) if before else None
+        points = {p: rain_arrival(grid, motion, where) for p, where in self.points[radar].items()}
+        with self.lock:
+            self.frames[radar] = [*kept, (at, grid)]
+            self.state[radar] = {"time": int(at), "wet_cells": len(wet_cells(grid)), "motion": motion,
+                                 "points": {p: {"dbz": d, "minutes": m, "nearest_km": k} for p, (d, m, k) in points.items()}}
+        day = os.path.join(DATA_DIR, "radar", radar, time.strftime("%Y-%m-%d", time.gmtime(at)))
+        os.makedirs(os.path.dirname(day), exist_ok=True)
+        # the pictures are kept too: another way of reckoning can be tried on them
+        for ending, row in ((".points.jsonl.gz", [int(at), motion, points]), (".grids.jsonl.gz", [int(at), base64.b64encode(zlib.compress(grid, 9)).decode()])):
+            with gzip.open(day + ending, "at", encoding="utf-8") as f:
+                f.write(json.dumps(row, separators=(",", ":")) + "\n")
+        self.forget(radar)
+
+    def forget(self, radar):
+        folder, first = os.path.join(DATA_DIR, "radar", radar), time.strftime("%Y-%m-%d", time.gmtime(self.clock() - RADAR_KEEP_DAYS * DAY))
+        for name in os.listdir(folder):
+            if re.match(r"\d{4}-\d\d-\d\d\.", name) and name[:10] < first:
+                os.remove(os.path.join(folder, name))
+
+    def rows(self, radar):
+        """What was expected, oldest first; a broken line ends its day."""
+        folder = os.path.join(DATA_DIR, "radar", radar)
+        for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+            if name.endswith(".points.jsonl.gz"):
+                try:
+                    with gzip.open(os.path.join(folder, name), "rt", encoding="utf-8") as f:
+                        yield from map(json.loads, f)
+                except (OSError, EOFError, ValueError, zlib.error) as e:
+                    log(f"radar: {name}: {type(e).__name__}: {e}")
+
+    def check(self):
+        """How the expectations over the airports came true, from their own reports."""
+        out = {}
+        for radar in RADARS:
+            rows = list(self.rows(radar))
+            for point in self.points[radar]:
+                kept = read_kept(f"stations/{point}.json.gz")
+                if kept and rows:
+                    seen = [(int(datetime.strptime(t, "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).timestamp()), rained(w)) for t, (_, w) in sorted(kept["metar"].items())]
+                    expected = [(at, *points[point]) for at, _, points in rows if point in points]
+                    out[point] = {"moving_here": radar_score([(at, m) for at, _, m, _ in expected], seen),
+                                  "or_near": radar_score([(at, RADAR_PROMISE if m is None and k is not None and k <= RADAR_NEAR else m) for at, _, m, k in expected], seen)}
+        return out
+
+    def place(self, place_id):
+        """What the radar sees around a place, None = nothing is known about it."""
+        with self.lock:
+            for s in self.state.values():
+                if place_id in s["points"]:
+                    return {"time": s["time"], **s["points"][place_id]}
+        return None
+
+    def document(self):
+        with self.lock:
+            state = dict(self.state)
+        return {"radars": state, "check": self.check(), "promise_minutes": RADAR_PROMISE}
+
+    def metrics(self):
+        m = Metrics()
+        with self.lock:
+            for r in RADARS:
+                if r in self.state:
+                    m.add("weather_radar_last_picture_timestamp_seconds", self.state[r]["time"], {"radar": r}, "Time of the last radar picture that was read.")
+                m.add("weather_radar_errors_total", self.errors[r], {"radar": r}, "Radar pictures that could not be read since start.", "counter")
+        return m.render()
+
+    def run(self):
+        turn = 0
+        while True:
+            host = RADAR_BROKERS[turn % len(RADAR_BROKERS)]
+            try:
+                for name in radar_news(host, self.clock):
+                    self.step(name)
+            except Exception as e:  # the radar must not stop the exporter
+                log(f"radar news of {host}: {type(e).__name__}: {e}")
+            turn += 1
+            time.sleep(60)
+
+
+def rained(weather):
+    return bool(RAIN.search(re.sub(r"\bVC\w+", "", weather)))
+
+
+def radar_score(expected, seen):
+    """expected: [(time, minutes)], seen: [(time, rain)] of the airport, both in order. A warning is right when the airport
+    reports rain before the promised time plus RADAR_GRACE; after a warning the next one counts two hours later. A rain is a report with
+    it after an hour without; only the time the radar was watched counts."""
+    grace, warnings, right = RADAR_GRACE * 60, [], 0
+    if not expected or not seen:
+        return None
+    until, times = seen[-1][0], [t for t, _ in seen]
+    for at, minutes in expected:
+        if not minutes or minutes > RADAR_PROMISE or warnings and at - warnings[-1][0] < 7200:
+            continue
+        end = at + minutes * 60 + grace
+        i = bisect.bisect_right(times, at)
+        if end > until or i == 0 or seen[i - 1][1]:  # not known yet, or it rains already
+            continue
+        warnings.append((at, minutes))
+        right += any(rain for t, rain in seen[i:] if t <= end)
+    looked, rains, caught, ahead = [t for t, _ in expected], 0, 0, []
+    for i, (t, rain) in enumerate(seen):
+        if not rain or any(r for s, r in seen[max(0, i - 6):i] if t - s <= 3700):
+            continue
+        k = bisect.bisect_left(looked, t)
+        if not k or t - looked[k - 1] > 2700:
+            continue
+        rains += 1
+        first = [at for at, minutes in warnings if t - (RADAR_PROMISE + RADAR_GRACE) * 60 <= at < t]
+        if first:
+            caught += 1
+            ahead.append((t - first[0]) / 60)
+    return {"warnings": len(warnings), "right": right, "rains": rains, "caught": caught,
+            "minutes_ahead": round(sum(ahead) / len(ahead)) if ahead else None, "since": expected[0][0]}
+
+
 def archive_url(place, year):
     return ARCHIVE_URL + "?" + urllib.parse.urlencode({
         "latitude": place["latitude"], "longitude": place["longitude"], "timezone": place["timezone"], "wind_speed_unit": "ms",
@@ -1999,13 +2490,13 @@ class Places:
             return body
 
 
-def make_handler(poller, places=None):
+def make_handler(poller, places=None, radar=None):
     places = places or Places(poller, [])
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path.startswith("/metrics"):
-                self._send(200, poller.metrics()[0] + places.silence() + HOSTS.metrics(), "text/plain; version=0.0.4; charset=utf-8")
+                self._send(200, poller.metrics()[0] + places.silence() + (radar.metrics() if radar else "") + HOSTS.metrics(), "text/plain; version=0.0.4; charset=utf-8")
             elif self.path.split("?")[0] in ("/api/weather", "/api/history"):
                 query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
                 place_id = (query.get("place") or [""])[0]
@@ -2020,6 +2511,11 @@ def make_handler(poller, places=None):
                 query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
                 body = archive_answer(places, *((query.get(k) or [""])[0] for k in ("place", "year", "station")))
                 self._send(404 if body is None else 200, json.dumps(body or {"error": "not in the archive"}, ensure_ascii=False, separators=(",", ":")),
+                           "application/json; charset=utf-8")
+            elif self.path.split("?")[0] == "/api/radar":
+                place_id = (urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("place") or [""])[0]
+                body = None if radar is None else radar.place(place_id) if place_id else radar.document()
+                self._send(404 if body is None else 200, json.dumps(body or {"error": "no radar here"}, separators=(",", ":")),
                            "application/json; charset=utf-8")
             elif self.path.startswith("/health"):
                 ok = poller.healthy()
@@ -2069,7 +2565,11 @@ def main():
     places = Places(poller)
     if DATA_DIR and ARCHIVE_PLACES:
         threading.Thread(target=Years([p.place for k, p in places.pollers.items() if k in ARCHIVE_PLACES]).run, daemon=True).start()
-    Server((LISTEN_ADDRESS, PORT), make_handler(poller, places)).serve_forever()
+    radar = None
+    if DATA_DIR and RADAR:
+        radar = Radar([p.place for k, p in places.pollers.items() if country_of(k) == ""] + [x for x in STATIONS if x.get("country", "") == "" and not str(x["id"]).isdigit()])
+        threading.Thread(target=radar.run, daemon=True).start()
+    Server((LISTEN_ADDRESS, PORT), make_handler(poller, places, radar)).serve_forever()
 
 
 if __name__ == "__main__":
