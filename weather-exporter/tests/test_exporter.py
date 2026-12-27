@@ -367,7 +367,7 @@ class PlacesTest(unittest.TestCase):
 
     def test_sources_of_a_place(self):
         place = wx.place_info(self.CONFIGURED[1])
-        self.assertEqual(set(wx.sources(place, warnings=False)), {"forecast", "air_quality", "air_global", "air_silam", "metar"})
+        self.assertEqual(set(wx.sources(place, warnings=False)), {"forecast", "models", "air_quality", "air_global", "air_silam", "metar"})
         self.assertIn("latitude=35.3364", wx.forecast_url(place))
         self.assertEqual(place["metar"], "LCEN")
 
@@ -585,7 +585,7 @@ class RussiaTest(unittest.TestCase):
     def test_place_outside_the_european_grids(self):
         raw = {"id": "ru-tomsk", "latitude": 56.484, "longitude": 84.948, "timezone": "Asia/Tomsk"}
         place = wx.place_info(raw)
-        self.assertEqual(set(wx.sources(place, warnings=False)), {"forecast", "air_quality", "air_silam"})
+        self.assertEqual(set(wx.sources(place, warnings=False)), {"forecast", "models", "air_quality", "air_silam"})
         url = wx.silam_url(place, NOW)
         self.assertTrue(url.startswith(wx.SILAM_GLOBAL_URL) and "var=vmr_O3_gas" in url and "vertCoord" not in url, url)
         row = wx.read_silam('time,cnc_PM2_5[unit="kg/m3"],cnc_PM10[unit="kg/m3"],vmr_dust[unit="kg/mole"],vmr_NO2_gas[unit="mole/mole"],vmr_O3_gas[unit="mole/mole"]\n'
@@ -752,11 +752,24 @@ class HttpTest(unittest.TestCase):
         self.assertTrue(seen[0][0].endswith("meteoalarm-legacy-atom-cyprus"))
         self.assertIn("*/*", seen[0][1], "MeteoAlarm answers 406 to atom+xml alone")
 
+    def test_models_disagree(self):
+        def spread(tail, usual=(0, 0, 0)):
+            columns = {f"temperature_2m_max_{m}": [20 + usual[k]] * 7 + [t[k] for t in tail] for k, m in enumerate(wx.COMPARED)}
+            return wx.json_part("models", {"daily": {"time": [f"2026-12-{n:02}" for n in range(20, 27 + len(tail))], **columns}}, NOW)["spread"]
+        self.assertEqual(spread([(14, 18, 15), (14, 16, 15)]), [{"date": "2026-12-27", "low": 14, "high": 18, "sure": False}, {"date": "2026-12-28", "low": 14, "high": 16, "sure": True}])
+        self.assertTrue(spread([(24, 19, 20)], (4, -1, 0))[0]["sure"], "they always differ here")
+        self.assertTrue(spread([(20, 20, 20)], (4, 0, 0))[0]["sure"], "and today they agree")
+        self.assertEqual(spread([(14, None, 19)])[0]["sure"], False, "two are enough")
+        self.assertIsNone(spread([(14, None, None)]), "nothing to compare with")
+        self.assertIsNone(wx.json_part("models", {}, NOW)["spread"])
+        self.assertEqual(wx.cost("open-meteo.com", wx.models_url()), 1)
+        self.assertEqual(wx.cost("open-meteo.com", wx.FORECAST_URL + "?daily=a,b,c,d,e&models=x,y,z"), 1.5)
+
     def test_source_urls(self):
         self.assertIn("wind_speed_unit=ms", wx.forecast_url())
         self.assertIn("relative_humidity_2m", wx.forecast_url().split("hourly=")[1].split("&")[0])
         self.assertIn("latitude=34.7754", wx.forecast_url())
-        self.assertEqual(set(wx.sources()), {"forecast", "air_quality", "air_global", "air_silam", "metar", "official", "warnings"})
+        self.assertEqual(set(wx.sources()), {"forecast", "models", "air_quality", "air_global", "air_silam", "metar", "official", "warnings"})
         self.assertEqual([wx.optional(v) for v in ("off", "None", "-", "LCPH", "")], ["", "", "", "LCPH", ""])
 
 

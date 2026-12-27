@@ -6,6 +6,7 @@ Free sources without API keys, each polled on its own schedule:
                FORECAST_HOURS hours and FORECAST_DAYS days, sunrise and sunset;
   air_quality  Open-Meteo air quality API: European AQI, PM10, PM2.5, dust, ozone, NO2;
   metar        the METAR of a nearby airport (aviationweather.gov): what the instruments measure;
+  models       the highest temperature of the next days by three models: how far they disagree;
   official     the official forecast of the national weather service through WMO World Weather;
   warnings     official weather warnings from MeteoAlarm (Atom feed of one country).
 Model and station readings share metric names and differ by the `source` label (model / station),
@@ -42,7 +43,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.14.0"
+__version__ = "1.15.0"
 
 
 def load_config(path):
@@ -108,6 +109,7 @@ INTERVALS = {  # seconds between polls of each source (minimum 60)
     "air_station": 1800,  # hourly measurements
     "air_global": 10800,  # the second opinion, a coarse grid
     "air_silam": 21600,  # computed once a day, a slow server
+    "models": 21600,  # how far the weather models disagree
     "roshydromet": 1800,
     "ims": 900,
     "kktc_official": 3600,
@@ -128,7 +130,7 @@ RETRY_SECONDS = 300  # after a failure, try again this soon; twice as long after
 IDLE_SECONDS = int(setting("IDLE_SECONDS", "idle_seconds", 0))  # poll interval of a place without users; 0: every place counts as used
 ACTIVE_SECONDS = 3 * 3600  # a place stays in use this long after a request with `for`
 CHECK_SECONDS = 6 * 3600  # the models are asked this often when it is not a person who asks
-MODELS = ("forecast", "air_quality", "air_global", "air_silam", "marine")  # computed a few times a day
+MODELS = ("forecast", "air_quality", "air_global", "air_silam", "marine", "models")  # computed a few times a day
 PLACE_FORECAST_SECONDS = 1800  # the forecast of the places without metrics
 MINUTE, HOUR, DAY = 60, 3600, 86400
 LIMITS = {  # what a service allows an address, (seconds, amount); a request for more than 10 variables is several for Open-Meteo
@@ -508,6 +510,26 @@ def json_forecast(data):
             "hourly": json_rows(data.get("hourly"), HOURLY, offset, "time"),
             "daily": json_rows(data.get("daily"), DAILY, offset, "date"),
             "minutes": json_minutes(data.get("minutely_15"), offset)}
+
+
+def json_models(data):
+    """The highest temperature of every day by the models: `low`, `high`, and `sure`: false when they disagree. A constant
+    difference (a shore, a slope) is no doubt, so the usual one of the days before is taken off as well."""
+    daily = data.get("daily") or {}
+    columns = [c for c in ([number(v) for v in daily.get(f"temperature_2m_max_{m}") or []] for m in COMPARED) if c]
+    days = daily.get("time") or []
+
+    def values(i):
+        return [c[i] if i < len(c) else None for c in columns]
+    past = [v for v in map(values, range(min(COMPARED_PAST, len(days)))) if len(v) > 1 and None not in v]
+    usual = [sum(v[k] - sum(v) / len(v) for v in past) / len(past) if past else 0 for k in range(len(columns))]
+    out = []
+    for i in range(COMPARED_PAST, len(days)):
+        found = [(v, v - usual[k]) for k, v in enumerate(values(i)) if v is not None]
+        if len(found) > 1:
+            apart = min(max(x) - min(x) for x in zip(*found))
+            out.append({"date": days[i], "low": min(v for v, _ in found), "high": max(v for v, _ in found), "sure": apart < DISAGREE})
+    return {"spread": out or None}
 
 
 def json_minutes(block, offset):
@@ -1189,6 +1211,8 @@ def json_part(name, data, now, offset=0):
         return {name: data if now - data["time"] < AIR_STATION_MAX_AGE else None}
     if name == "marine":
         return json_marine(data)
+    if name == "models":
+        return json_models(data)
     if name == "warnings":
         return {"warnings": read_warnings(data, now)}
     if name == "official":
@@ -1198,12 +1222,13 @@ def json_part(name, data, now, offset=0):
 
 # --- Sources ----------------------------------------------------------------------------------
 def cost(host, url):
-    """What the service counts for a request: Open-Meteo 1.5 calls for 15 variables, MyMemory characters, the others one."""
+    """What the service counts for a request: Open-Meteo 1.5 calls for 15 variables (each of `models` has its own), MyMemory characters, the others one."""
     query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
     if host == "api.mymemory.translated.net":
         return len("".join(query.get("q", [])))
     if host == "open-meteo.com":
-        return max(1.0, sum(len(v.split(",")) for k in ("current", "minutely_15", "hourly", "daily") for v in query.get(k, [])) / 10)
+        models = len(query.get("models", [""])[0].split(","))
+        return max(1.0, models * sum(len(v.split(",")) for k in ("current", "minutely_15", "hourly", "daily") for v in query.get(k, [])) / 10)
     return 1
 
 
@@ -1291,6 +1316,17 @@ def forecast_url(place=HOME):
                  "wind_speed_10m_max,wind_gusts_10m_max,uv_index_max,sunrise,sunset,daylight_duration"})
 
 
+COMPARED = ("ecmwf_ifs025", "gfs_seamless", "icon_seamless")
+COMPARED_PAST = 7  # days before today: how the models usually differ here
+DISAGREE = 4  # degrees
+
+
+def models_url(place=HOME):
+    return FORECAST_URL + "?" + urllib.parse.urlencode({
+        "latitude": place["latitude"], "longitude": place["longitude"], "timezone": place["timezone"], "past_days": COMPARED_PAST,
+        "forecast_days": 4, "daily": "temperature_2m_max", "models": ",".join(COMPARED)})
+
+
 def marine_url(place=HOME):
     return MARINE_URL + "?" + urllib.parse.urlencode({
         "latitude": place["latitude"], "longitude": place["longitude"], "timezone": place["timezone"],
@@ -1346,7 +1382,8 @@ def fetch_history(place):
 
 def sources(place=HOME, warnings=True):
     """name -> (fetch() -> raw data, build(metrics, data)) for the enabled sources."""
-    out = {"forecast": (lambda: json.loads(http_get(forecast_url(place))), build_forecast)}
+    out = {"forecast": (lambda: json.loads(http_get(forecast_url(place))), build_forecast),
+           "models": (lambda: json.loads(http_get(models_url(place))), no_metrics)}
     if AIR_QUALITY:
         out["air_quality"] = (lambda: json.loads(http_get(air_quality_url(place))), build_air_quality)
         if in_europe(place):  # elsewhere air_quality is the global model itself
@@ -1528,7 +1565,7 @@ class Poller:
                "location": {**{k: self.place[k] for k in ("id", "name", "latitude", "longitude")}, "timezone": self.place["timezone"]},
                "utc_offset_seconds": next((d.get("utc_offset_seconds") or 0 for name, d, _, _ in snapshot if name == "forecast" and d), 0),
                "current": None, "hourly": [], "daily": [], "station": None, "air": None, "air_global": None, "air_silam": None, "air_station": None, "official": None, "warnings": None,
-               "minutes": [], "sea": None,
+               "minutes": [], "sea": None, "spread": None,
                "sources": {name: {"ok": ok, "updated": None if at is None else round(at)} for name, _, ok, at in snapshot}}
         offset = out["utc_offset_seconds"]
         for name, data, _, _ in snapshot:

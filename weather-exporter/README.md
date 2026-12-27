@@ -203,6 +203,9 @@ Central Europe and North America Open-Meteo interpolates it from hourly models, 
 `sea` is the nearest sea cell by the hour (`wave`, metres, and water `temperature`) for places marked `sea: true`, else
 `null`. `air.hours` has `aqi`, `dust` and the `pollen` in the air for the next 48 hours at most.
 
+`spread` tells how far three models (ECMWF, GFS, ICON) disagree about the highest temperature of today and the next three days: `date`,
+`low`, `high` and `sure`, which is `false` from 4° on. Their usual difference at the place over the week before does not count. Asked every six hours.
+
 `dust_waves` of a model are the spells with 150 µg/m³ of dust or more (`start`, `end`, `peak`; `null` = outside the series), of
 `air_station` the measured ones, PM10 of 120 or more, kept in memory for three days.
 
