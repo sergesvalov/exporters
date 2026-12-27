@@ -764,7 +764,7 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(spread([(14, None, 19)])[0]["sure"], False, "two are enough")
         self.assertIsNone(spread([(14, None, None)]), "nothing to compare with")
         self.assertIsNone(wx.json_part("models", {}, NOW)["spread"])
-        self.assertEqual(wx.cost("open-meteo.com", wx.models_url()), 1)
+        self.assertEqual(wx.cost("open-meteo.com", wx.models_url()), 1.2)
         self.assertEqual(wx.cost("open-meteo.com", wx.FORECAST_URL + "?daily=a,b,c,d,e&models=x,y,z"), 1.5)
 
     def test_source_urls(self):
@@ -805,11 +805,36 @@ class LessonsTest(unittest.TestCase):
         self.assertEqual(got["own"], {"station": "LCPH", "days": 39, "error": 0, "open_meteo": 2, "list": [{"date": "2026-12-01", "temperature_min": 10, "temperature_max": 20}]})
         self.assertEqual(got["rain_check"], [{"date": "2026-12-01", "models": 1, "of": 4, "came": 0, "days": 20}, {"date": "2026-12-02", "models": 0, "of": 4, "came": 0, "days": 20}])
 
+    def test_promised_snow_is_checked_apart(self):
+        days = [f"2026-11-{d:02}" for d in range(1, 31)]
+        hourly = {"time": [f"{d}T{h:02}:00" for d in days for h in range(24)]}
+        for k, m in enumerate(wx.LEARN_FROM):  # even days: snow by everybody; odd ones: by the first model only
+            hourly[f"temperature_2m_previous_day1_{m}"] = [-3] * 720
+            hourly[f"precipitation_previous_day1_{m}"] = [0.1] * 720
+            hourly[f"snowfall_previous_day1_{m}"] = [0.1 if i // 24 % 2 == 0 or k == 0 else 0 for i in range(720)]
+        csv_ = "station,valid,tmpc,wxcodes\n" + "".join(
+            f"UUWW,{d} {h:02}:00,-3,{('-SN' if i % 2 == 0 else '-RA' if i % 4 == 1 else 'M') if h == 6 else 'M'}\n" for i, d in enumerate(days) for h in range(24))
+        found = wx.lessons({"hourly": hourly}, wx.days_seen(wx.read_past_metar(csv_), "UTC"), "UUWW")
+        self.assertEqual(found["snow"], {"4": [15, 15], "1": [0, 15]}, "rain is no snow")
+        columns = {"time": ["2026-12-01", "2026-12-02"], **{f"snowfall_sum_{m}": [2, 0] for m in wx.COMPARED}}
+        daily = [{"date": "2026-12-01", "snowfall": 1.5}, {"date": "2026-12-02", "snowfall": 0}]
+        self.assertEqual(wx.own_forecast(found, {"daily": columns}, daily)["snow_check"], [{"date": "2026-12-01", "models": 4, "of": 4, "came": 15, "days": 15}])
+
+    def test_hours_just_gone(self):
+        n = wx.PAST_HOURS + wx.FORECAST_HOURS
+        hourly = {"time": list(range(n)), "temperature_2m": [2] * 3 + [-4] * (n - 3), "precipitation": [0] * n, "snowfall": [0.5] * n, "snow_depth": [0.05] * n}
+        data = wx.read_forecast(json.dumps({"hourly": hourly}))
+        self.assertEqual((data["hourly"]["time"][0], len(data["hourly"]["snowfall"])), (wx.PAST_HOURS, wx.FORECAST_HOURS), "the first hour is still the current one")
+        self.assertEqual(wx.json_past_hours(data["past_hourly"]), {"snow_before": 6.0, "thaw_before": True})
+        cold = dict(data["past_hourly"], temperature_2m=[-4] * wx.PAST_HOURS)
+        self.assertFalse(wx.json_past_hours(cold)["thaw_before"])
+        self.assertEqual(wx.json_past_hours(None), {"snow_before": None, "thaw_before": None})
+
     def test_nothing_is_shown_without_a_proof(self):
         self.assertIsNone(self.learn(40)["models"], "too few days")
         self.assertIsNone(self.learn(miss=dict.fromkeys(self.MISS, 0.0))["models"], "Open-Meteo is as good")
         self.assertEqual(wx.lessons({}, {})["days"], 0)
-        self.assertEqual(wx.own_forecast(wx.lessons({}, {}), {}, []), {"own": None, "rain_check": None})
+        self.assertEqual(wx.own_forecast(wx.lessons({}, {}), {}, []), {"own": None, "rain_check": None, "snow_check": None})
 
     def test_past_days_are_asked_once_and_kept(self):
         now, asked = [datetime(2026, 12, 27, 12, tzinfo=timezone.utc).timestamp()], []
@@ -821,12 +846,12 @@ class LessonsTest(unittest.TestCase):
             day = 26 if len(asked) < 3 else 27
             if "iastate" in url:
                 return "station,valid,tmpc,wxcodes\n" + "".join(f"LCPH,2026-12-{day} {h:02}:00,{h},{'-RA' if h == 3 else 'M'}\n" for h in range(22))
-            return json.dumps({"hourly": {"time": [f"2026-12-{day}T00:00"], "temperature_2m_previous_day1_best_match": [day]}})
+            return json.dumps({"hourly": {"time": [f"2026-12-{day}T00:00"], "temperature_2m_previous_day1_best_match": [day], "snowfall_previous_day1_best_match": [0]}})
         with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.object(wx, "http_get", source), unittest.mock.patch.object(wx, "DATA_DIR", folder):
             get = lambda: wx.Past(lambda: now[0], 0).get({"id": "LCPH", "latitude": 1, "longitude": 2}, "UTC")  # noqa: E731 - every time as after a restart
             get()
-            both = ({"hourly": {"time": ["2026-12-26T00:00", "2026-12-27T00:00"], "temperature_2m_previous_day1_best_match": [26, 27]}},
-                    {"2026-12-26": (0, 21, True), "2026-12-27": (0, 21, True)})
+            both = ({"hourly": {"time": ["2026-12-26T00:00", "2026-12-27T00:00"], "temperature_2m_previous_day1_best_match": [26, 27], "snowfall_previous_day1_best_match": [0, 0]}},
+                    {"2026-12-26": (0, 21, True, False), "2026-12-27": (0, 21, True, False)})
             self.assertEqual(get(), both)
             self.assertEqual(get(), both, "the sources are silent: the kept days are used")
             now[0] += 30 * 86400
@@ -865,7 +890,7 @@ class LessonsTest(unittest.TestCase):
             self.assertIn("lessons", wx.sources())
             self.assertIsNone(wx.lessons_station(dict(wx.HOME, id="il-haifa")))
         self.assertNotIn("lessons", wx.sources())
-        self.assertAlmostEqual(wx.cost("open-meteo.com", wx.past_forecasts_url(near, "Asia/Nicosia")), 6.86, 1)
+        self.assertAlmostEqual(wx.cost("open-meteo.com", wx.past_forecasts_url(near, "Asia/Nicosia")), 10.29, 1)
 
 
 class IdleTest(unittest.TestCase):

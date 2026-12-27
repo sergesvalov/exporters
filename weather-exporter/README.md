@@ -6,7 +6,7 @@ sources that need no API key or account:
 | Source | What | Default poll |
 |--------|------|--------------|
 | `forecast`: [Open-Meteo](https://open-meteo.com) forecast API | Current conditions (model data, 15-minute steps), the next 48 hours, the next 7 days, sunrise and sunset | 15 min |
-| `lessons`: Open-Meteo previous runs API and the METAR archive of Iowa State University | How wrong the forecasts for tomorrow were over 120 days: `own` and `rain_check` | 24 h |
+| `lessons`: Open-Meteo previous runs API and the METAR archive of Iowa State University | How wrong the forecasts for tomorrow were over 120 days: `own`, `rain_check` and `snow_check` | 24 h |
 | `air_quality`: Open-Meteo air quality API | European AQI, PM10, PM2.5, Saharan dust, ozone, NO2 | 1 h |
 | `metar`: METAR of a nearby airport ([aviationweather.gov](https://aviationweather.gov/data/api/)) | What the instruments measure: temperature, dew point, wind, pressure, visibility, clouds | 10 min |
 | `official`: [WMO World Weather](https://worldweather.wmo.int) | The official forecast of the national weather service (for Cyprus: the Department of Meteorology) | 1 h |
@@ -118,7 +118,7 @@ The main place follows the same rule. While nobody uses it, `weather_place_activ
 With `DATA_DIR` the past is fetched once and then read from the files (gzip JSON):
 
 - `stations/<airport>.json.gz`: every METAR (`metar`, UTC time -> temperature and phenomena) and what the models promised a day before (`forecast`, local hour).
-  120 days the first time, then the last week once a day; nothing is thrown away. `own` and `rain_check` are computed from here, also when the sources are silent.
+  120 days the first time, then the last week once a day; nothing is thrown away. `own`, `rain_check` and `snow_check` are computed from here, also when the sources are silent.
 - `years/<place>/<year>.json.gz`: `ARCHIVE_YEARS` full past years of `ARCHIVE_PLACES` by the hour from the [Open-Meteo archive](https://open-meteo.com/en/docs/historical-weather-api) (reanalysis, not
   station readings): temperature, humidity, precipitation, weather code, clouds, wind and gusts. A year costs 26 calls, one is asked a minute and only while less than
   30 % of the limit is used. A new year is added a week after its end.
@@ -241,6 +241,9 @@ Central Europe and North America Open-Meteo interpolates it from hourly models, 
 match of Open-Meteo, each without its usual mistake of the last 30 days and weighted by how steady it has been. `station` is the airport, `days` how many
 past days it was checked on, `error` and `open_meteo` the mean mistakes for tomorrow in °C, both at the airport itself. Every day is checked only by
 what was known before it. `null` = no airport, fewer than 30 checked days, or not better than Open-Meteo by a tenth.
+
+`snow_before` is the snow of the last 12 hours, cm, and `thaw_before` whether it was wet above zero in the last 18; `snowfall` of an hour and of a day is in cm, `snow_depth` in m.
+`snow_check` is the same as `rain_check` for days with 1 cm of snow or more, only when a model promises it; compared with SN, SG and PL in the METAR.
 
 `rain_check` tells for the next days how many models (`models` of `of`) promise 1 mm or more, and on how many of the past days with the same number
 (`came` of `days`) the airport reported rain or snow; the days with fewer than ten such cases are left out.

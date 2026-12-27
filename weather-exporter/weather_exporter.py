@@ -53,7 +53,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
-__version__ = "1.19.0"
+__version__ = "1.20.0"
 
 
 def load_config(path):
@@ -498,11 +498,32 @@ CURRENT = {"temperature_2m": "temperature", "apparent_temperature": "apparent_te
 HOURLY = {"temperature_2m": "temperature", "relative_humidity_2m": "humidity", "apparent_temperature": "apparent_temperature",
           "precipitation": "precipitation", "precipitation_probability": "precipitation_probability",
           "weather_code": "code", "wind_speed_10m": "wind_speed", "wind_gusts_10m": "wind_gust",
-          "uv_index": "uv_index", "is_day": "is_day"}
+          "uv_index": "uv_index", "is_day": "is_day", "snowfall": "snowfall", "snow_depth": "snow_depth"}  # cm in the hour, m on the ground
 DAILY = {"temperature_2m_max": "temperature_max", "temperature_2m_min": "temperature_min",
          "precipitation_sum": "precipitation", "precipitation_probability_max": "precipitation_probability",
          "wind_speed_10m_max": "wind_speed", "wind_gusts_10m_max": "wind_gust", "uv_index_max": "uv_index",
-         "weather_code": "code"}
+         "weather_code": "code", "snowfall_sum": "snowfall"}
+PAST_HOURS = 18  # the forecast also brings the hours just gone: did snow fall at night, did it thaw
+
+
+def read_forecast(text):
+    """The past hours apart: everybody else counts the hours from now."""
+    data = json.loads(text)
+    hourly = data.get("hourly") or {}
+    gone = max(0, len(hourly.get("time") or []) - FORECAST_HOURS)
+    if gone:
+        data["past_hourly"] = {k: v[:gone] for k, v in hourly.items()}
+        data["hourly"] = {k: v[gone:] for k, v in hourly.items()}
+    return data
+
+
+def json_past_hours(block):
+    """`snow_before`: cm of snow in the last 12 hours; `thaw_before`: it was wet above zero in the last PAST_HOURS. None = not known."""
+    if not block:
+        return {"snow_before": None, "thaw_before": None}
+    rows = [{k: number(block[k][i]) for k in ("temperature_2m", "precipitation", "snowfall", "snow_depth")} for i in range(len(block["time"]))]
+    return {"snow_before": round(sum(h["snowfall"] or 0 for h in rows[-12:]), 1),
+            "thaw_before": any((h["temperature_2m"] or 0) >= 1 and ((h["precipitation"] or 0) >= 0.2 or (h["snow_depth"] or 0) >= 0.01) for h in rows)}
 
 
 def json_rows(block, names, offset, time_key):
@@ -528,7 +549,8 @@ def json_forecast(data):
     return {"current": current,
             "hourly": json_rows(data.get("hourly"), HOURLY, offset, "time"),
             "daily": json_rows(data.get("daily"), DAILY, offset, "date"),
-            "minutes": json_minutes(data.get("minutely_15"), offset)}
+            "minutes": json_minutes(data.get("minutely_15"), offset),
+            **json_past_hours(data.get("past_hourly"))}
 
 
 def json_models(data):
@@ -1341,13 +1363,13 @@ def http_read(url, accept, timeout, encoding):
 def forecast_url(place=HOME):
     return FORECAST_URL + "?" + urllib.parse.urlencode({
         "latitude": place["latitude"], "longitude": place["longitude"], "timezone": place["timezone"], "wind_speed_unit": "ms",
-        "forecast_days": FORECAST_DAYS, "forecast_hours": FORECAST_HOURS,
+        "forecast_days": FORECAST_DAYS, "forecast_hours": FORECAST_HOURS, "past_hours": PAST_HOURS,
         "current": "temperature_2m,relative_humidity_2m,apparent_temperature,dew_point_2m,precipitation,weather_code,"
                    "cloud_cover,pressure_msl,wind_speed_10m,wind_direction_10m,wind_gusts_10m,uv_index,is_day",
         "hourly": ",".join(HOURLY),
         "minutely_15": "precipitation,weather_code", "forecast_minutely_15": 16,
         "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max,"
-                 "wind_speed_10m_max,wind_gusts_10m_max,uv_index_max,sunrise,sunset,daylight_duration"})
+                 "wind_speed_10m_max,wind_gusts_10m_max,uv_index_max,sunrise,sunset,daylight_duration,snowfall_sum"})
 
 
 COMPARED = ("ecmwf_ifs025", "gfs_seamless", "icon_seamless")
@@ -1358,7 +1380,7 @@ DISAGREE = 4  # degrees
 def models_url(place=HOME):
     return FORECAST_URL + "?" + urllib.parse.urlencode({
         "latitude": place["latitude"], "longitude": place["longitude"], "timezone": place["timezone"], "past_days": COMPARED_PAST,
-        "forecast_days": 4, "daily": "temperature_2m_max,temperature_2m_min,precipitation_sum", "models": ",".join(COMPARED)})
+        "forecast_days": 4, "daily": "temperature_2m_max,temperature_2m_min,precipitation_sum,snowfall_sum", "models": ",".join(COMPARED)})
 
 
 # --- Our own forecast: four models, each without its usual mistake at the airport nearby ----------
@@ -1373,6 +1395,8 @@ CHECKED_DAYS = 30  # and nothing is shown until so many days have been checked
 BETTER = 0.1  # shown only when it is wrong by a tenth (and by 0.1 degrees) less than Open-Meteo
 WET = 1  # mm a day: the model promises rain
 RAIN_CASES = 10  # days with the same promise
+SNOWY = 1  # cm a day: the model promises snow
+SNOW = re.compile("SN|SG|PL")
 RAIN = re.compile("RA|DZ|SN|TS|SG|PL|GR|GS|UP")
 
 
@@ -1403,7 +1427,7 @@ def past_forecasts_url(station, zone, days=LEARN_DAYS):
     """For the airport itself, not for the town: the difference between the two places is not a mistake."""
     return PAST_FORECASTS_URL + "?" + urllib.parse.urlencode({
         "latitude": station["latitude"], "longitude": station["longitude"], "timezone": zone, "past_days": days, "forecast_days": 1,
-        "hourly": "temperature_2m_previous_day1,precipitation_previous_day1", "models": ",".join(LEARN_FROM)})
+        "hourly": "temperature_2m_previous_day1,precipitation_previous_day1,snowfall_previous_day1", "models": ",".join(LEARN_FROM)})
 
 
 def past_metar_url(station, now, days=LEARN_DAYS):
@@ -1420,12 +1444,12 @@ def read_past_metar(text):
 
 
 def days_seen(reports, zone):
-    """local date -> (lowest, highest, was there rain or snow); the days with a gap are left out."""
+    """local date -> (lowest, highest, was there rain or snow, was there snow); the days with a gap are left out."""
     days, zone = {}, ZoneInfo(zone)
     for when, (temp, weather) in reports.items():
         at = datetime.strptime(when, "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).astimezone(zone)
-        days.setdefault(at.date().isoformat(), []).append((at.hour, temp, bool(RAIN.search(re.sub(r"\bVC\w+", "", weather)))))
-    return {d: (min(t for _, t, _ in x), max(t for _, t, _ in x), any(w for *_, w in x)) for d, x in days.items() if len({h for h, *_ in x}) >= 20}
+        days.setdefault(at.date().isoformat(), []).append((at.hour, temp, *(bool(kind.search(re.sub(r"\bVC\w+", "", weather))) for kind in (RAIN, SNOW))))
+    return {d: (min(h[1] for h in x), max(h[1] for h in x), any(h[2] for h in x), any(h[3] for h in x)) for d, x in days.items() if len({h for h, *_ in x}) >= 20}
 
 
 class Past:
@@ -1442,7 +1466,8 @@ class Past:
             now = self.clock()
             known = (read_kept(name) if DATA_DIR else self.memory.get(name)) or {"metar": {}, "forecast": {}}
             recent = min(max(known[k], default="") for k in known) >= time.strftime("%Y-%m-%d", time.gmtime(now - 5 * DAY))
-            days = 7 if recent else LEARN_DAYS
+            whole = recent and any(k.startswith("snowfall") for k in known["forecast"][max(known["forecast"])])  # what older versions kept has no snow
+            days = 7 if whole else LEARN_DAYS
             try:
                 metar = read_past_metar(http_get(past_metar_url(station, now, days), "text/csv, text/plain", 60))
                 time.sleep(self.pause)
@@ -2048,20 +2073,27 @@ def average(values):
 
 
 def lessons(forecasts, seen, station=""):
-    """{station, days, error, open_meteo, models: {model: [[usual mistake, weight] of the lowest, of the highest]}, rain: {models that promised it: [came, days]}}.
+    """{station, days, error, open_meteo, models: {model: [[usual mistake, weight] of the lowest, of the highest]}, rain: {models that promised it: [came, days]}, snow: the same}.
     `models` is None unless our forecast has been closer than Open-Meteo: every day is checked by what was known before it."""
-    hourly, promised = forecasts.get("hourly") or {}, {}
+    hourly, promised, snow = forecasts.get("hourly") or {}, {}, {}
     for model in LEARN_FROM:
         for i, when in enumerate(hourly.get("time") or []):
             temp, rain = (column(hourly, f"{k}_previous_day1_{model}", i) for k in ("temperature_2m", "precipitation"))
             if temp is not None:
                 promised.setdefault(when[:10], {}).setdefault(model, []).append((temp, rain or 0))
+            fell = column(hourly, f"snowfall_previous_day1_{model}", i)
+            if fell is not None:
+                snow.setdefault(when[:10], {}).setdefault(model, []).append(fell)
     days = [d for d in sorted(promised) if d in seen and all(len(promised[d].get(m, ())) >= 23 for m in LEARN_FROM)]
-    out = {"station": station, "days": max(0, len(days) - FIRST_DAYS), "error": None, "open_meteo": None, "models": None, "rain": {}}
+    out = {"station": station, "days": max(0, len(days) - FIRST_DAYS), "error": None, "open_meteo": None, "models": None, "rain": {}, "snow": {}}
     for d in days:
         n = str(sum(sum(r for _, r in promised[d][m]) >= WET for m in LEARN_FROM))
         came, all_days = out["rain"].get(n, [0, 0])
         out["rain"][n] = [came + seen[d][2], all_days + 1]
+        if all(len(snow.get(d, {}).get(m, ())) >= 23 for m in LEARN_FROM):
+            n = str(sum(sum(snow[d][m]) >= SNOWY for m in LEARN_FROM))
+            came, all_days = out["snow"].get(n, [0, 0])
+            out["snow"][n] = [came + seen[d][3], all_days + 1]
     if out["days"] < CHECKED_DAYS:
         return out
     ours, theirs, learnt = [], [], {m: [] for m in LEARN_FROM}
@@ -2092,10 +2124,10 @@ def fetch_lessons(place, station):
 
 
 def own_forecast(learnt, models, daily):
-    """{own, rain_check}: the days of our forecast, and how often it rained when as many models promised rain."""
+    """{own, rain_check, snow_check}: the days of our forecast, and how often it rained or snowed when as many models promised it."""
     days = models.get("daily") or {}
     rows_ = {d["date"]: d for d in daily}
-    own, rain = [], []
+    own, checks = [], {"rain": [], "snow": []}
     for i, date in enumerate(days.get("time") or []):
         if date not in rows_:
             continue
@@ -2108,12 +2140,13 @@ def own_forecast(learnt, models, daily):
                 edges.append(round(sum(v * w for v, w in found) / sum(w for _, w in found), 1) if len(found) >= 3 else None)
             if None not in edges and edges[0] <= edges[1]:
                 own.append({"date": date, "temperature_min": edges[0], "temperature_max": edges[1]})
-        wet = [v for v in of("precipitation", "precipitation_sum").values() if v is not None]
-        n = sum(v >= WET for v in wet)
-        came, all_days = learnt["rain"].get(str(n), [0, 0])
-        if len(wet) == len(LEARN_FROM) and all_days >= RAIN_CASES:
-            rain.append({"date": date, "models": n, "of": len(wet), "came": came, "days": all_days})
-    return {"own": {**{k: learnt[k] for k in ("station", "days", "error", "open_meteo")}, "list": own} if own else None, "rain_check": rain or None}
+        for kind, key, name, enough in (("rain", "precipitation", "precipitation_sum", WET), ("snow", "snowfall", "snowfall_sum", SNOWY)):
+            found = [v for v in of(key, name).values() if v is not None]
+            n = sum(v >= enough for v in found)
+            came, all_days = learnt[kind].get(str(n), [0, 0])
+            if len(found) == len(LEARN_FROM) and all_days >= RAIN_CASES and (n or kind == "rain"):
+                checks[kind].append({"date": date, "models": n, "of": len(found), "came": came, "days": all_days})
+    return {"own": {**{k: learnt[k] for k in ("station", "days", "error", "open_meteo")}, "list": own} if own else None, "rain_check": checks["rain"] or None, "snow_check": checks["snow"] or None}
 
 
 def marine_url(place=HOME):
@@ -2171,7 +2204,7 @@ def fetch_history(place):
 
 def sources(place=HOME, warnings=True):
     """name -> (fetch() -> raw data, build(metrics, data)) for the enabled sources."""
-    out = {"forecast": (lambda: json.loads(http_get(forecast_url(place))), build_forecast),
+    out = {"forecast": (lambda: read_forecast(http_get(forecast_url(place))), build_forecast),
            "models": (lambda: json.loads(http_get(models_url(place))), no_metrics)}
     airport = lessons_station(place)
     if airport:
@@ -2357,7 +2390,7 @@ class Poller:
                "location": {**{k: self.place[k] for k in ("id", "name", "latitude", "longitude")}, "timezone": self.place["timezone"]},
                "utc_offset_seconds": next((d.get("utc_offset_seconds") or 0 for name, d, _, _ in snapshot if name == "forecast" and d), 0),
                "current": None, "hourly": [], "daily": [], "station": None, "air": None, "air_global": None, "air_silam": None, "air_station": None, "official": None, "warnings": None,
-               "minutes": [], "sea": None, "spread": None, "own": None, "rain_check": None,
+               "minutes": [], "sea": None, "spread": None, "own": None, "rain_check": None, "snow_check": None, "snow_before": None, "thaw_before": None,
                "sources": {name: {"ok": ok, "updated": None if at is None else round(at)} for name, _, ok, at in snapshot}}
         offset = out["utc_offset_seconds"]
         for name, data, _, _ in snapshot:
