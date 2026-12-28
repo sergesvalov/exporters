@@ -579,6 +579,9 @@ class RussiaTest(unittest.TestCase):
             {"forecastDate": "2026-12-23", "weather": "Cloudy", "minTemp": "-4", "maxTemp": "3"}]}}}
         self.assertEqual(wx.json_official(answer, issued + 86400)["official"]["days"][0]["temperature_max"], 3)
         self.assertIsNone(wx.json_official(answer, issued + 49 * 3600)["official"], "nobody updates it")
+        answer["city"]["forecast"]["issueDate"] = ""
+        self.assertIsNone(wx.json_official(answer, issued + 7 * 86400)["official"], "all its days have passed")
+        answer["city"]["forecast"]["issueDate"] = "2026-12-21 12:00:00"
         now = [issued + 3600]
         main = wx.Poller({"forecast": (lambda: FORECAST, wx.build_forecast)}, lambda: now[0])
         places = wx.Places(main, [raw], lambda p: wx.Poller({"forecast": (lambda: FORECAST, wx.build_forecast), "official": (lambda: answer, wx.no_metrics)}, main.clock, p))

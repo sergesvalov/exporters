@@ -53,7 +53,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
-__version__ = "1.22.0"
+__version__ = "1.22.1"
 
 
 def load_config(path):
@@ -768,7 +768,7 @@ def json_official(data, now):
             day.update(date=labels["date"], weather=labels["weather"])
         else:
             day["temperature_max" if "_max_" in name else "temperature_min"] = value
-    if issued is not None and now - issued > OFFICIAL_MAX_AGE:  # the service stopped updating: a forecast days old is worse than none
+    if not days or issued is not None and now - issued > OFFICIAL_MAX_AGE:  # nothing for today or later, or the service stopped updating: a forecast days old is worse than none
         return {"official": None}
     return {"official": {"service": "wmo", "issued": issued, "days": list(days.values())}}
 
