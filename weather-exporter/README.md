@@ -6,7 +6,7 @@ sources that need no API key or account:
 | Source | What | Default poll |
 |--------|------|--------------|
 | `forecast`: [Open-Meteo](https://open-meteo.com) forecast API | Current conditions (model data, 15-minute steps), the next 48 hours, the next 7 days, sunrise and sunset | 15 min |
-| `lessons`: Open-Meteo previous runs API and the METAR archive of Iowa State University | How wrong the forecasts for tomorrow were over 120 days: `own`, `rain_check` and `snow_check` | 24 h |
+| `lessons`: Open-Meteo previous runs API, the METAR archive of Iowa State University and SYNOP from ogimet.com | How wrong the forecasts for tomorrow were over 120 days: `own`, `chance`, `rain_check` and `snow_check` | 24 h |
 | `air_quality`: Open-Meteo air quality API | European AQI, PM10, PM2.5, Saharan dust, ozone, NO2 | 1 h |
 | `metar`: METAR of a nearby airport ([aviationweather.gov](https://aviationweather.gov/data/api/)) | What the instruments measure: temperature, dew point, wind, pressure, visibility, clouds | 10 min |
 | `official`: [WMO World Weather](https://worldweather.wmo.int) | The official forecast of the national weather service (for Cyprus: the Department of Meteorology) | 1 h |
@@ -117,8 +117,8 @@ The main place follows the same rule. While nobody uses it, `weather_place_activ
 
 With `DATA_DIR` the past is fetched once and then read from the files (gzip JSON):
 
-- `stations/<airport>.json.gz`: every METAR (`metar`, UTC time -> temperature and phenomena) and what the models promised a day before (`forecast`, local hour).
-  120 days the first time, then the last week once a day; nothing is thrown away. `own`, `rain_check` and `snow_check` are computed from here, also when the sources are silent.
+- `stations/<station>.json.gz`: every METAR or SYNOP (`metar`, UTC time -> temperature and phenomena), what the models promised a day before and the chance of rain (`forecast`, local hour).
+  120 days the first time, then the last week once a day; nothing is thrown away. `own`, `chance`, `rain_check` and `snow_check` are computed from here, also when the sources are silent.
 - `years/<place>/<year>.json.gz`: `ARCHIVE_YEARS` full past years of `ARCHIVE_PLACES` by the hour from the [Open-Meteo archive](https://open-meteo.com/en/docs/historical-weather-api) (reanalysis, not
   station readings): temperature, humidity, precipitation, weather code, clouds, wind and gusts. A year costs 26 calls, one is asked a minute and only while less than
   30 % of the limit is used. A new year is added a week after its end.
@@ -139,6 +139,8 @@ With `RADAR=true` the exporter reads the two radars of the [Department of Meteor
 
 Expectations and grids are kept in `DATA_DIR/radar` for 120 days. `GET /api/radar` returns the last state and `check`, the expectations against the METAR of the airports
 (`moving_here`: rain within 45 minutes of the picture by its motion; `or_near`: the same or rain within 30 km): `warnings`, `right`, `rains`, `caught`, `minutes_ahead`.
+`rule` is the rule in use: expect the rain `minutes_sooner`, and count rain within `near_km` as coming. From ten rains and ten warnings on the exporter picks
+every 6 hours the one of nine that caught the most rains while at least every second warning was right.
 `?place=<id>` returns one place: `time`, `dbz`, `minutes` (0 = it rains, null = not expected), `nearest_km`. Metrics: `weather_radar_last_picture_timestamp_seconds{radar}`, `weather_radar_errors_total{radar}`.
 
 ## Metrics
@@ -203,7 +205,8 @@ Warnings concern the whole island, so with `PLACES` every place gets those of bo
 or `kktc`), and `warning_sources` says which services have fresh data.
 
 `PLACES` adds other places: a JSON list (or `places` in the config file) of objects with `id`,
-`name`, `latitude`, `longitude` and optional `region`, `metar`, `wmo_city`. For Northern Cyprus
+`name`, `latitude`, `longitude` and optional `region`, `metar`, `wmo_city`, `learn` (the id of the station whose thermometer corrects the forecast; by default the
+nearest airport within 20 km, then the nearest SYNOP station). For Northern Cyprus
 `timezone` is needed outside the main time zone. For Russia `roshydromet_area` (`Москва`) replaces the Cypriot warnings by those of
 [Roshydromet](https://meteoinfo.ru/). For Georgia `georgia_station` is the station code of [air.gov.ge](https://air.gov.ge/) (`air_station` is then its name for the
 reader), and `warnings: "off"` turns the Cypriot warnings off: `warnings` is `null`, `warning_sources` is empty.
@@ -239,10 +242,13 @@ Central Europe and North America Open-Meteo interpolates it from hourly models, 
 `spread` tells how far three models (ECMWF, GFS, ICON) disagree about the highest temperature of today and the next three days: `date`,
 `low`, `high` and `sure`, which is `false` from 4° on. Their usual difference at the place over the week before does not count. Asked every six hours.
 
-`own` is our forecast of the lowest and highest temperature (`list`) for a place with an airport of its country within 20 km: ECMWF, GFS, ICON and the best
-match of Open-Meteo, each without its usual mistake of the last 30 days and weighted by how steady it has been. `station` is the airport, `days` how many
-past days it was checked on, `error` and `open_meteo` the mean mistakes for tomorrow in °C, both at the airport itself. Every day is checked only by
-what was known before it. `null` = no airport, fewer than 30 checked days, or not better than Open-Meteo by a tenth.
+`own` is our forecast of the temperature for a place with a thermometer of its country within 20 km: ECMWF, GFS, ICON and the best match of Open-Meteo, with ECMWF AIFS and UKMO where they
+help, each without its usual mistake of the last 30 days and weighted by how steady it has been. `list` has the lowest and highest of the days, `hours` the temperature by the hour, corrected
+for the hour of the day (`[]` = no better than Open-Meteo by the hour). `station` is the thermometer, `days` how many past days it was checked on, `error` and `open_meteo` the mean mistakes for tomorrow
+in °C, both at the station itself. Every day is checked only by what was known before it. `null` = no station, fewer than 30 checked days, or not better than Open-Meteo by a tenth.
+
+`chance` of an hour and of the next four days is how often, %, the airport within 30 km reported rain when the model gave such a `precipitation_probability`; `chance_half` of an hour is the same for half a day whose
+wettest hour is this one. `null` = no airport, too few days, or counting has not been better than the model itself. For "take an umbrella" use the probability of the model: a rainy day rarely has a certain hour.
 
 An hour is named by its start: `time` 14:00 is 14:00-15:00. Open-Meteo stamps precipitation, its chance, snowfall and gusts with the end of the hour, so they are moved by one hour, in the metrics and in the history too.
 `snow_before` is the snow of the last 12 hours, cm, and `thaw_before` whether it was wet above zero in the last 18; `snowfall` of an hour and of a day is in cm, `snow_depth` in m.

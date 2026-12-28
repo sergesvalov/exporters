@@ -768,7 +768,7 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(spread([(14, None, 19)])[0]["sure"], False, "two are enough")
         self.assertIsNone(spread([(14, None, None)]), "nothing to compare with")
         self.assertIsNone(wx.json_part("models", {}, NOW)["spread"])
-        self.assertEqual(wx.cost("open-meteo.com", wx.models_url()), 1.2)
+        self.assertEqual(wx.cost("open-meteo.com", wx.models_url()), 2.5)
         self.assertEqual(wx.cost("open-meteo.com", wx.FORECAST_URL + "?daily=a,b,c,d,e&models=x,y,z"), 1.5)
 
     def test_source_urls(self):
@@ -806,8 +806,73 @@ class LessonsTest(unittest.TestCase):
         for m, off in list(self.MISS.items())[1:]:
             columns |= {f"temperature_2m_max_{m}": [20 + off] * 4, f"temperature_2m_min_{m}": [10 + off, 10 + off, None, 10], f"precipitation_sum_{m}": [0, 0, 0, 0]}
         got = wx.own_forecast(found, {"daily": columns}, daily)
-        self.assertEqual(got["own"], {"station": "LCPH", "days": 39, "error": 0, "open_meteo": 2, "list": [{"date": "2026-12-01", "temperature_min": 10, "temperature_max": 20}]})
+        self.assertEqual(got["own"], {"station": "LCPH", "days": 39, "error": 0, "open_meteo": 2, "list": [{"date": "2026-12-01", "temperature_min": 10, "temperature_max": 20}], "hours": []})
         self.assertEqual(got["rain_check"], [{"date": "2026-12-01", "models": 1, "of": 4, "came": 0, "days": 20}, {"date": "2026-12-02", "models": 0, "of": 4, "came": 0, "days": 20}])
+
+    def hourly_lesson(self, days=80, hours=range(24), sparse=False, extra=None):
+        """Open-Meteo is 3 degrees wrong in the afternoon only; the others are 1 degree too warm all day."""
+        times = [datetime(2026, 9, 1) + timedelta(hours=h) for h in range(24 * days)]
+        off = lambda m, t: (3 if 12 <= t.hour < 18 else 0) if m == "best_match" else (extra or {}).get(m, 1 + (t.toordinal() * 7 % 5 - 2) / 2)  # noqa: E731
+        hourly = {"time": [t.strftime("%Y-%m-%dT%H:%M") for t in times], **{f"temperature_2m_previous_day1_{m}": [10 + t.hour / 4 + off(m, t) for t in times] for m in (*wx.LEARN_FROM, *(extra or {}))}}
+        reports = {t.strftime("%Y-%m-%d %H:%M"): [10 + t.hour / 4, None if sparse else ""] for t in times if t.hour in hours}
+        return wx.lessons({"hourly": hourly}, {} if sparse else wx.days_seen(reports, "UTC"), "x", wx.hours_seen(reports, "UTC"), sparse)
+
+    def test_every_hour_has_its_own_mistake(self):
+        found = self.hourly_lesson()
+        self.assertLess(found["hours"]["error"], .5 * found["hours"]["open_meteo"])
+        bias = found["hours"]["models"]["best_match"][0]
+        self.assertTrue(bias[14] > 2.5 and bias[3] < .4, bias)
+        noon = datetime(2026, 12, 1, 14, tzinfo=timezone.utc).timestamp()
+        models = {"hourly": {"time": ["2026-12-01T14:00"], **{f"temperature_2m_{m}": [21] for m in wx.COMPARED}}}
+        got = wx.own_hours(found["hours"], models["hourly"], [{"time": noon, "temperature": 23.0}, {"time": noon + 3600, "temperature": 23.0}], 0)
+        self.assertEqual([h["time"] for h in got], [noon], "an hour of which only one model speaks is left as it is")
+        self.assertAlmostEqual(got[0]["temperature"], 20, 0)
+        self.assertEqual(wx.own_hours(None, models["hourly"], [{"time": noon, "temperature": 23.0}], 0), [])
+
+    def test_a_station_that_reports_every_three_hours(self):
+        found = self.hourly_lesson(hours=range(0, 24, 3), sparse=True)
+        self.assertTrue(found["models"] and found["hours"])
+        self.assertEqual((found["rain"], found["snow"]), ({}, {}), "it does not tell the rain")
+        self.assertIsNone(self.hourly_lesson(hours=(0, 6, 12), sparse=True)["models"], "too few reports in a day")
+
+    def test_more_models_only_where_they_help(self):
+        self.assertIn(wx.EXTRA[0], self.hourly_lesson(extra={wx.EXTRA[0]: 0})["models"])
+        self.assertNotIn(wx.EXTRA[1], self.hourly_lesson(extra={wx.EXTRA[0]: 0})["models"], "it has no past here")
+        self.assertEqual(tuple(self.hourly_lesson()["models"]), wx.LEARN_FROM)
+
+    def chances(self, rains, said=90, dry=0, days=90):
+        """Every fourth hour the model says `said` %, and it rains in `rains` of ten of them; in the others in `dry` of ten."""
+        times = [datetime(2026, 9, 1) + timedelta(hours=h) for h in range(24 * days)]
+        wet = lambda i: i // 4 * 7 % 10 < rains if i % 4 == 0 else i * 7 % 10 < dry  # noqa: E731
+        hourly = {"time": [(t + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M") for t in times], "probability": [said if i % 4 == 0 else 0 for i in range(len(times))]}
+        return wx.chance_lessons(hourly, {t.strftime("%Y-%m-%d %H:%M"): [10, "-RA" if wet(i) else ""] for i, t in enumerate(times)}, "UTC")
+
+    def test_a_chance_is_what_came_true(self):
+        table = self.chances(4)["hour"]
+        self.assertTrue(38 <= wx.chance_of(table, 90) <= 44, table)
+        self.assertEqual((wx.chance_of(table, 0), wx.chance_of(table, None), wx.chance_of(None, 50)), (0, None, None))
+        self.assertTrue(15 < wx.chance_of(table, 45) < 25, "between the steps along a line")
+        self.assertIsNone(self.chances(9)["hour"], "the model is as good")
+        self.assertIsNone(self.chances(4, dry=3)["hour"], "snowflakes on dry days")
+        self.assertIsNone(self.chances(4, days=40)["hour"], "too few days")
+        self.assertEqual([y for _, y in wx.chance_table([(2, True), (40, False), (95, True)] * 20, 0)], [100, 100, 100], "never falling")
+        hourly, daily = [{"precipitation_probability": 90}], [{"precipitation_probability": 90} for _ in range(6)]
+        wx.rain_chances({"hour": table, "half": None, "day": [[90, 77]]}, hourly, daily)
+        self.assertEqual((hourly[0]["chance_half"], [d.get("chance") for d in daily]), (None, [77] * 4 + [None] * 2))
+
+    def test_thermometer_and_rain_of_two_stations(self):
+        town, airport = {"id": "27612"}, {"id": "UUWW"}
+        asked = []
+        past = types.SimpleNamespace(get=lambda s, zone: asked.append(s["id"]) or ({"hourly": {}}, {}))
+        with unittest.mock.patch.object(wx, "PAST", past):
+            found = wx.fetch_lessons({"timezone": "UTC"}, [town], airport)
+            self.assertEqual((asked, found["station"], found["seen"]), (["UUWW", "27612"], "27612", None))
+            asked.clear()
+            wx.fetch_lessons({"timezone": "UTC"}, [airport], airport)
+            self.assertEqual(asked, ["UUWW"])
+            asked.clear()
+            wx.fetch_lessons({"timezone": "UTC"}, [airport, town], airport)
+            self.assertEqual(asked, ["UUWW", "27612"], "the airport has no full days")
 
     def test_promised_snow_is_checked_apart(self):
         days = [f"2026-11-{d:02}" for d in range(1, 31)]
@@ -861,22 +926,24 @@ class LessonsTest(unittest.TestCase):
 
         def source(url, *a, **k):
             asked.append(url)
-            if len(asked) > 4:
+            if len(asked) > 6:
                 raise OSError("no answer")
-            day = 26 if len(asked) < 3 else 27
+            day = 26 if len(asked) < 4 else 27
             if "iastate" in url:
                 return "station,valid,tmpc,wxcodes\n" + "".join(f"LCPH,2026-12-{day} {h:02}:00,{h},{'-RA' if h == 3 else 'M'}\n" for h in range(22))
-            return json.dumps({"hourly": {"time": [f"2026-12-{day}T00:00"], "temperature_2m_previous_day1_best_match": [day], "snowfall_previous_day1_best_match": [0]}})
+            if "precipitation_probability" in url:
+                return json.dumps({"hourly": {"time": [f"2026-12-{day}T00:00"], "precipitation_probability": [day]}})
+            return json.dumps({"hourly": {"time": [f"2026-12-{day}T00:00"], **{f"temperature_2m_previous_day1_{m}": [day] for m in wx.EXTRA}}})
         with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.object(wx, "http_get", source), unittest.mock.patch.object(wx, "DATA_DIR", folder):
             get = lambda: wx.Past(lambda: now[0], 0).get({"id": "LCPH", "latitude": 1, "longitude": 2}, "UTC")  # noqa: E731 - every time as after a restart
             get()
-            both = ({"hourly": {"time": ["2026-12-26T00:00", "2026-12-27T00:00"], "temperature_2m_previous_day1_best_match": [26, 27], "snowfall_previous_day1_best_match": [0, 0]}},
-                    {"2026-12-26": (0, 21, True, False), "2026-12-27": (0, 21, True, False)})
-            self.assertEqual(get(), both)
+            both = ({"hourly": {"time": ["2026-12-26T00:00", "2026-12-27T00:00"], **{f"temperature_2m_previous_day1_{m}": [26, 27] for m in wx.EXTRA}, "probability": [26, 27]}},
+                    {f"2026-12-{day} {h:02}:00": [h, "-RA" if h == 3 else ""] for day in (26, 27) for h in range(22)})
+            self.assertEqual(wx.days_seen(get()[1], "UTC"), {"2026-12-26": (0, 21, True, False), "2026-12-27": (0, 21, True, False)})
             self.assertEqual(get(), both, "the sources are silent: the kept days are used")
             now[0] += 30 * 86400
             self.assertRaises(OSError, get)
-        self.assertTrue("month1=8" in asked[0] and "past_days=120" in asked[1] and "month1=12" in asked[2] and "past_days=7" in asked[3])
+        self.assertTrue("month1=8" in asked[0] and "past_days=120" in asked[1] and "month1=12" in asked[3] and "past_days=7" in asked[4])
 
     def test_past_years_are_fetched_once(self):
         now, asked = [datetime(2026, 12, 27, tzinfo=timezone.utc).timestamp()], []
@@ -906,11 +973,15 @@ class LessonsTest(unittest.TestCase):
     def test_only_an_airport_nearby(self):
         near = {"id": "LCPH", "latitude": wx.LATITUDE + .05, "longitude": wx.LONGITUDE}
         with unittest.mock.patch.object(wx, "STATIONS", [dict(near, latitude=wx.LATITUDE + 1), near, dict(near, id="17600"), dict(near, country="ru")]):
-            self.assertEqual(wx.lessons_station(wx.HOME), near)
+            self.assertEqual([s["id"] for s in wx.thermometers(wx.HOME)], ["LCPH", "17600"])
+            self.assertEqual([s["id"] for s in wx.thermometers(dict(wx.HOME, learn="17600"))], ["17600"])
             self.assertIn("lessons", wx.sources())
-            self.assertIsNone(wx.lessons_station(dict(wx.HOME, id="il-haifa")))
+            self.assertEqual(wx.thermometers(dict(wx.HOME, id="il-haifa")), [])
+        far = dict(near, latitude=wx.LATITUDE + .23)  # 26 km
+        with unittest.mock.patch.object(wx, "STATIONS", [far, dict(near, id="17600")]):
+            self.assertEqual((wx.thermometers(wx.HOME)[0]["id"], wx.nearest(wx.HOME, wx.RAIN_RADIUS, False)), ("17600", far), "the thermometer of the town, the rain of the airport")
         self.assertNotIn("lessons", wx.sources())
-        self.assertAlmostEqual(wx.cost("open-meteo.com", wx.past_forecasts_url(near, "Asia/Nicosia")), 10.29, 1)
+        self.assertAlmostEqual(wx.cost("open-meteo.com", wx.past_forecasts_url(near, "Asia/Nicosia")), 15.43, 1)
 
 
 class IdleTest(unittest.TestCase):
@@ -1239,6 +1310,19 @@ class RadarTest(unittest.TestCase):
             radar.add("PFO", NOW, self.grid(58, 26))
         self.assertEqual(sorted(radar.place("LCPH")), ["dbz", "minutes", "nearest_km", "time"])
         self.assertIsNone(radar.place("moscow"))
+
+    def test_the_rule_is_learnt(self):
+        """The rain comes an hour after a picture that sees it 20 km away and not coming here."""
+        day, rains = 86400, 12
+        seen = [(t, t % day in (43200, 45000)) for t in range(0, rains * day, 1800)]
+        looks = [(t, 20 if 39600 <= t % day < 43200 else None) for t in range(0, rains * day, 600)]
+        self.assertEqual(wx.radar_rule([([(t, 0, None, k) for t, k in looks], seen)]), (0, 0), "the first rule never warned: there is nothing to compare")
+        moving = [(t, 0, 40 if k and t // day < 10 else None, k) for t, k in looks]
+        self.assertEqual(wx.radar_rule([(moving[:5 * 144], seen[:5 * 48])]), (0, 0), "too few rains")
+        self.assertEqual(wx.radar_rule([(moving, seen)])[1], 30, "two rains more are caught by what is near")
+        always = [(t, 0, m, 20) for t, _, m, _ in moving]
+        self.assertEqual(wx.radar_rule([(always, seen)])[1], 0, "but not when it is always near")
+        self.assertEqual([wx.radar_expected((10, 15), *x) for x in ((40, 9), (0, 0), (None, 12), (None, 20), (None, None), (8, 1))], [30, 0, 30, None, None, 5])
 
     def test_score(self):
         report = [(i * 1800, False) for i in range(8)] + [(8 * 1800, True), (9 * 1800, True)] + [(i * 1800, False) for i in range(10, 40)]
