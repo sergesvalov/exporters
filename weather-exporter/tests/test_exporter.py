@@ -1311,13 +1311,26 @@ class RadarTest(unittest.TestCase):
         self.assertEqual(sorted(radar.place("LCPH")), ["dbz", "minutes", "nearest_km", "time"])
         self.assertIsNone(radar.place("moscow"))
 
+    def test_the_other_radar_steps_in(self):
+        now, limassol, cape = [NOW], {"id": "limassol", "latitude": 34.68, "longitude": 33.04}, {"id": "rizokarpaso", "latitude": 35.5972, "longitude": 34.3811}
+        radar = wx.Radar([limassol, cape], lambda: now[0], ask_wind=lambda: NO_WIND)
+        self.assertEqual([list(radar.points[r]) + ["|"] + list(radar.spare[r]) for r in ("PFO", "LCA")], [["limassol", "|"], ["rizokarpaso", "|", "limassol"]])
+        with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.object(wx, "DATA_DIR", folder):
+            radar.add("LCA", NOW, self.grid(58, 26))
+            self.assertEqual(radar.place("limassol")["time"], NOW, "the nearest one has shown nothing yet")
+            radar.add("PFO", NOW - 60, self.grid(58, 26))
+            self.assertEqual(radar.place("limassol")["time"], NOW - 60, "the nearest one is preferred")
+            radar.add("LCA", NOW + 3000, self.grid(58, 26))
+            now[0] = NOW + 3000
+            self.assertEqual(radar.place("limassol")["time"], NOW + 3000, "the nearest one is silent")
+
     def test_the_rule_is_learnt(self):
         """The rain comes an hour after a picture that sees it 20 km away and not coming here."""
         day, rains = 86400, 12
         seen = [(t, t % day in (43200, 45000)) for t in range(0, rains * day, 1800)]
         looks = [(t, 20 if 39600 <= t % day < 43200 else None) for t in range(0, rains * day, 600)]
         self.assertEqual(wx.radar_rule([([(t, 0, None, k) for t, k in looks], seen)]), (0, 0), "the first rule never warned: there is nothing to compare")
-        moving = [(t, 0, 40 if k and t // day < 10 else None, k) for t, k in looks]
+        moving = [(t, 0, 30 if k and t // day < 10 else None, k) for t, k in looks]
         self.assertEqual(wx.radar_rule([(moving[:5 * 144], seen[:5 * 48])]), (0, 0), "too few rains")
         self.assertEqual(wx.radar_rule([(moving, seen)])[1], 30, "two rains more are caught by what is near")
         always = [(t, 0, m, 20) for t, _, m, _ in moving]
@@ -1328,10 +1341,10 @@ class RadarTest(unittest.TestCase):
         report = [(i * 1800, False) for i in range(8)] + [(8 * 1800, True), (9 * 1800, True)] + [(i * 1800, False) for i in range(10, 40)]
         looks = [(t, None) for t in range(0, 39 * 1800, 600)]
         self.assertEqual(wx.radar_score(looks, report)["rains"], 1)
-        early = [(t, 40 if t == 12000 else 80 if t == 11400 else None) for t, _ in looks]
+        early = [(t, 30 if t == 12600 else 40 if t == 12000 else None) for t, _ in looks]
         s = wx.radar_score(early, report)
-        self.assertEqual((s["warnings"], s["right"], s["caught"], s["minutes_ahead"]), (1, 1, 1, 40), "80 minutes is no warning yet")
-        wrong = [(t, 40 if 30000 <= t < 33000 else None) for t, _ in looks]
+        self.assertEqual((s["warnings"], s["right"], s["caught"], s["minutes_ahead"]), (1, 1, 1, 30), "40 minutes is no warning yet")
+        wrong = [(t, 30 if 30000 <= t < 33000 else None) for t, _ in looks]
         s = wx.radar_score(wrong, report)
         self.assertEqual((s["warnings"], s["right"], s["rains"], s["caught"]), (1, 0, 1, 0), "one warning, however often it is repeated")
         self.assertIsNone(wx.radar_score([], report))

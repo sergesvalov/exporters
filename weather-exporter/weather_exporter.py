@@ -53,7 +53,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
-__version__ = "1.23.0"
+__version__ = "1.24.0"
 
 
 def load_config(path):
@@ -1631,6 +1631,8 @@ RADAR_TOPICS = [f"{k}/a/wis2/cy-dom/data/core/weather/experimental/surface-based
 RADAR_SWEEP = "scan1"  # 1.4 degrees: above the hills and the interference of the lowest sweep, 1-3 km high where it matters
 RADAR_BLOCK = 1 << 16  # bytes read at once
 RADAR_REACH = 120  # km around the radar
+RADAR_EDGE = 10  # km: a place nearer to the edge than that is not covered; rain comes from the west and is seen before
+RADAR_SILENT = 2400  # seconds: with an older picture of the nearest radar the other one is asked, if it covers the place
 RADAR_CELL = 2  # km
 RADAR_SIDE = 2 * RADAR_REACH // RADAR_CELL  # cells
 RADAR_WET = 20  # dBZ, about half a millimetre an hour
@@ -1646,7 +1648,7 @@ RADAR_WIND_LEVEL = 700  # hPa, about 3 km: this wind carries the showers
 RADAR_FASTEST = 110  # km/h
 RADAR_ALIKE = 0.35  # share of the rain that must be found again in the next picture
 RADAR_KEEP_DAYS = 120
-RADAR_PROMISE = 45  # minutes from the picture, half an hour from the moment it is read: a warning is given when the rain is nearer than this
+RADAR_PROMISE = 30  # minutes from the picture: a warning is given when the rain is nearer. With 45 a third of the warnings was right, with 30 a half, and as many rains were caught
 RADAR_NEAR = 30  # km: the cautious rule also counts rain this near, wherever it goes
 RADAR_RULES = [(early, near) for near in (0, 15, 30) for early in (0, 10, 20)]  # minutes the rain is expected sooner; km from which it is expected wherever it goes
 RADAR_RAINS = 10  # and as many warnings: before that the first rule is kept
@@ -1973,11 +1975,11 @@ class Radar:
         self.ask_wind, self.wind, self.wind_at = ask_wind, [], -math.inf
         self.rule, self.learnt_at = RADAR_RULES[0], -math.inf
         self.waiting = {}  # name of a file -> [when to ask, attempts made]
-        self.points = {r: {} for r in RADARS}
+        self.points, self.spare, self.others = {r: {} for r in RADARS}, {r: {} for r in RADARS}, {}
         for p in points:
-            radar = min(RADARS, key=lambda r: kilometres(RADARS[r], p))
-            if kilometres(RADARS[radar], p) <= RADAR_REACH - 20:
-                self.points[radar][str(p["id"])] = radar_place(RADARS[radar], p)
+            covering = [r for r in sorted(RADARS, key=lambda r: kilometres(RADARS[r], p)) if kilometres(RADARS[r], p) <= RADAR_REACH - RADAR_EDGE]
+            for radar, points in zip(covering, (self.points, self.spare)):  # the nearest one, and the other for when it is silent
+                points[radar][str(p["id"])] = radar_place(RADARS[radar], p)
 
     def wanted(self, radar, at):
         now, last = self.clock(), self.last.get(radar, 0)
@@ -2024,7 +2026,9 @@ class Radar:
         wind = self.wind_aloft(at)
         motion = steering(seen, wind)
         points = {p: rain_arrival(grid, motion, where) for p, where in self.points[radar].items()}
+        spare = {p: rain_arrival(grid, motion, where) for p, where in self.spare[radar].items()}
         with self.lock:
+            self.others.update({p: {"time": int(at), "dbz": d, "minutes": m, "nearest_km": k} for p, (d, m, k) in spare.items()})
             self.frames[radar] = [*kept, (at, grid)]
             self.state[radar] = {"time": int(at), "wet_cells": len(wet_cells(grid)), "motion": motion, "seen": seen, "wind": wind,
                                  "points": {p: {"dbz": d, "minutes": m, "nearest_km": k} for p, (d, m, k) in points.items()}}
@@ -2093,11 +2097,10 @@ class Radar:
     def place(self, place_id):
         """What the radar sees around a place, None = nothing is known about it."""
         with self.lock:
-            for s in self.state.values():
-                if place_id in s["points"]:
-                    p = s["points"][place_id]
-                    return {"time": s["time"], **p, "minutes": radar_expected(self.rule, p["minutes"], p["nearest_km"])}
-        return None
+            found = [{"time": s["time"], **s["points"][place_id]} for s in self.state.values() if place_id in s["points"]]
+            found += [self.others[place_id]] if place_id in self.others else []
+        p = next((p for p in found if self.clock() - p["time"] <= RADAR_SILENT), found[0] if found else None)
+        return p and {**p, "minutes": radar_expected(self.rule, p["minutes"], p["nearest_km"])}
 
     def document(self):
         with self.lock:

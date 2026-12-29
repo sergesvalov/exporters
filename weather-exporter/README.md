@@ -135,10 +135,11 @@ With `RADAR=true` the exporter reads the two radars of the [Department of Meteor
 - New files are announced by the public MQTT brokers of the WMO, about a minute before they can be read, so a file is asked for several times.
 - Of a file of 30-50 MB one sweep (1.4 degrees) is read with range requests, less than a megabyte. HDF5 is read by a small reader of our own: only what these files use.
 - A picture becomes a grid of 2 km. Two pictures in a row give the motion of the rain; when they do not, or disagree with the wind at 700 hPa (Open-Meteo, asked every 3 hours), the wind does. That gives the arrival at every place and airport of Cyprus within 90 minutes.
+- A place gets the nearest radar; when it has been silent for 40 minutes, the other one, if that covers the place.
 - Every picture is read while it rains within 120 km, otherwise one in 15 minutes.
 
 Expectations and grids are kept in `DATA_DIR/radar` for 120 days. `GET /api/radar` returns the last state and `check`, the expectations against the METAR of the airports
-(`moving_here`: rain within 45 minutes of the picture by its motion; `or_near`: the same or rain within 30 km): `warnings`, `right`, `rains`, `caught`, `minutes_ahead`.
+(`moving_here`: rain within 30 minutes of the picture by its motion; `or_near`: the same or rain within 30 km): `warnings`, `right`, `rains`, `caught`, `minutes_ahead`.
 `rule` is the rule in use: expect the rain `minutes_sooner`, and count rain within `near_km` as coming. From ten rains and ten warnings on the exporter picks
 every 6 hours the one of nine that caught the most rains while at least every second warning was right.
 `?place=<id>` returns one place: `time`, `dbz`, `minutes` (0 = it rains, null = not expected), `nearest_km`. Metrics: `weather_radar_last_picture_timestamp_seconds{radar}`, `weather_radar_errors_total{radar}`.
