@@ -141,7 +141,7 @@ class EngineTest(unittest.TestCase):
             self.assertIsNone(we.chance_lessons(hourly, reports, "UTC", "AAAA")["net"], "it is wrong")
         daily = [{"date": "2026-12-01", "precipitation_probability": 60, "precipitation": 0.5}]
         wx.rain_chances({"net": table["net"]}, [], daily, {"time": ["2026-12-01"], "precipitation_sum_ecmwf_ifs025": [0.5], "precipitation_sum_gfs_seamless": [4.8], "precipitation_sum_icon_seamless": [0.5]})
-        self.assertEqual(daily[0]["chance"], 80, "the mean of 60 and of the network, which is sure")
+        self.assertEqual((daily[0]["chance"], daily[0]["chance_net"]), (80, 100), "the mean of 60 and of the network, which is sure")
         wx.rain_chances({"net": table["net"]}, [], daily, {})
         self.assertIsNone(daily[0]["chance"], "too few models")
 

@@ -559,7 +559,7 @@ def report(db, places, docs, today):
         if station in rows:
             days, theirs, ours, engine, used = rows[station]
             out.append({"place": p["id"], "station": station, "days": days, "open_meteo": theirs, "ours": ours, "engine": engine, "used": bool(used),
-                        "shown": bool(docs[p["id"]].get("hours")), "week_before": before.get(station)})
+                        "shown": bool(docs[p["id"]].get("hours")), "rain_network": bool((docs[p["id"]].get("chances") or {}).get("net")), "week_before": before.get(station)})
     return {"night": today, "nights": db.execute("SELECT count(DISTINCT night) FROM nights").fetchone()[0], "needed": ENGINE_NIGHTS, "places": out}
 
 

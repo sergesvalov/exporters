@@ -183,7 +183,7 @@ python tools/teach_school.py fetch school --config config.json --since 2024-03-0
 python tools/teach_school.py teach school --until 2027-08-31                                          # less than a minute
 ```
 
-`GET /api/engine` returns the last night: `at`, `nights` of `needed`, `places`: `open_meteo`, `ours`, `engine` (mean mistakes, °C), `used`, and `week_before`, the same three a week earlier.
+`GET /api/engine` returns the last night: `at`, `nights` of `needed`, `places`: `open_meteo`, `ours`, `engine` (mean mistakes, °C), `used`, `rain_network` (the network of the rain helps there; its own answer is `daily[].chance_net`), and `week_before`, the same three a week earlier.
 Metrics: `weather_engine_last_night_timestamp_seconds`, `weather_forecast_error_degrees{place,by}`.
 
 `GET /api/days?place=<id>` returns what the airport nearby saw on each of the last 120 days: `[lowest, highest, rain or snow, snow]`; 404 = no airport or not read yet.

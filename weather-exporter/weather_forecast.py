@@ -514,6 +514,7 @@ def rain_chances(tables, hourly, daily, models=None, offset=0):
         d["chance"] = chance_of(tables.get("day"), d["precipitation_probability"])
         by_net = net_chance(tables.get("net"), amounts, d.get("date"))
         if by_net is not None:
+            d["chance_net"] = round(by_net)  # what the network itself says; people ask it in the chat
             others = [x for x in (by_amount, d["chance"], d["precipitation_probability"]) if x is not None]
             by_amount = round((by_net + others[0]) / 2) if others else round(by_net)
         if by_amount is not None:  # a day is not drier than its wettest hour, counted from another forecast
