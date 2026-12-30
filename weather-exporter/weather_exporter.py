@@ -53,7 +53,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
-__version__ = "1.25.0"
+__version__ = "1.25.1"
 
 
 def load_config(path):
@@ -1654,7 +1654,8 @@ RADAR_WIND_SECONDS = 3 * 3600
 RADAR_WIND_LEVEL = 700  # hPa, about 3 km: this wind carries the showers
 RADAR_FASTEST = 110  # km/h
 RADAR_ALIKE = 0.35  # share of the rain that must be found again in the next picture
-RADAR_KEEP_DAYS = 120
+RADAR_KEEP_DAYS = 730  # nobody else keeps the pictures of Cyprus: two winters to try another way of reckoning on, about 100 MB a year
+RADAR_LEARN_DAYS = 120  # the rule and the check read only these: all of them would fill the memory
 RADAR_PROMISE = 30  # minutes from the picture: a warning is given when the rain is nearer. With 45 a third of the warnings was right, with 30 a half, and as many rains were caught
 RADAR_NEAR = 30  # km: the cautious rule also counts rain this near, wherever it goes
 RADAR_RULES = [(early, near) for near in (0, 15, 30) for early in (0, 10, 20)]  # minutes the rain is expected sooner; km from which it is expected wherever it goes
@@ -2068,10 +2069,10 @@ class Radar:
                 os.remove(os.path.join(folder, name))
 
     def rows(self, radar):
-        """What was expected, oldest first; a broken line ends its day."""
-        folder = os.path.join(DATA_DIR, "radar", radar)
+        """What was expected in the last RADAR_LEARN_DAYS, oldest first; a broken line ends its day."""
+        folder, first = os.path.join(DATA_DIR, "radar", radar), time.strftime("%Y-%m-%d", time.gmtime(self.clock() - RADAR_LEARN_DAYS * DAY))
         for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
-            if name.endswith(".points.jsonl.gz"):
+            if name.endswith(".points.jsonl.gz") and name[:10] >= first:
                 try:
                     with gzip.open(os.path.join(folder, name), "rt", encoding="utf-8") as f:
                         yield from map(json.loads, f)

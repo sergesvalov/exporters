@@ -1317,9 +1317,14 @@ class RadarTest(unittest.TestCase):
             self.assertEqual([r[1] for r in rows], [None, [36.0, 12.0], None])
             self.assertEqual(radar.document()["radars"]["PFO"]["wet_cells"], 0)
             self.assertIn('weather_radar_last_picture_timestamp_seconds{radar="PFO"}', radar.metrics())
+            files = lambda: len(os.listdir(os.path.join(folder, "radar", "PFO")))  # noqa: E731
+            kept = files()
             now[0] += 200 * wx.DAY
             radar.forget("PFO")
-            self.assertEqual(list(radar.rows("PFO")), [])
+            self.assertEqual((list(radar.rows("PFO")), files()), ([], kept), "kept, but too old to learn from")
+            now[0] += 600 * wx.DAY
+            radar.forget("PFO")
+            self.assertEqual(files(), 0)
 
     def test_wind_aloft_leads_when_the_pictures_do_not(self):
         text = json.dumps({"hourly": {"time": [NOW - 3600, NOW, NOW + 3600], "wind_speed_700hPa": [10, 40, None], "wind_direction_700hPa": [0, 270, 270]}})

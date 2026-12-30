@@ -138,7 +138,7 @@ With `RADAR=true` the exporter reads the two radars of the [Department of Meteor
 - A place gets the nearest radar; when it has been silent for 40 minutes, the other one, if that covers the place.
 - Every picture is read while it rains within 120 km, otherwise one in 15 minutes.
 
-Expectations and grids are kept in `DATA_DIR/radar` for 120 days. `GET /api/radar` returns the last state and `check`, the expectations against the METAR of the airports
+Expectations and grids are kept in `DATA_DIR/radar` for two years; the rule and `check` use the last 120 days. `GET /api/radar` returns the last state and `check`, the expectations against the METAR of the airports
 (`moving_here`: rain within 30 minutes of the picture by its motion; `or_near`: the same or rain within 30 km): `warnings`, `right`, `rains`, `caught`, `minutes_ahead`.
 `rule` is the rule in use: expect the rain `minutes_sooner`, and count rain within `near_km` as coming. From ten rains and ten warnings on the exporter picks
 every 6 hours the one of nine that caught the most rains while at least every second warning was right.
