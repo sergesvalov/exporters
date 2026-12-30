@@ -93,7 +93,7 @@ What the services ask for (read on 2026-12-26):
 | [Iowa Environmental Mesonet](https://mesonet.agron.iastate.edu/request/download.phtml) (METAR archive) | Quick requests one after another get `429`. | Once a day for an airport, one at a time with a pause; 120 days the first time, then a week. |
 | [ogimet.com](https://www.ogimet.com/getsynop_help.phtml.en) | "Please, don't abuse"; its `robots.txt` closes the site to crawlers, the documented `getsynop` is offered for programs. | One request for a block of station numbers, once an hour, only for the countries in use. |
 | [Cyprus air quality](https://www.airquality.dli.mlsi.gov.cy/robots.txt) | `Crawl-delay: 10`. | One page for all stations, every 30 minutes. |
-| [Department of Meteorology of Cyprus](https://www.dom.org.cy/AWS/OpenData/CyDoM.xml) (automatic stations) | An open file, renewed every ten minutes; no limit is stated. | One request in ten minutes, answered `304` when nothing changed. After a failure 20, 40 minutes and so on up to 6 hours; after a refusal 6 hours at once. |
+| [Department of Meteorology of Cyprus](https://www.dom.org.cy/AWS/OpenData/CyDoM.xml) (automatic stations) | An open file, renewed every ten minutes; no limit is stated. | One request in ten minutes. After a failure 20, 40 minutes and so on up to 6 hours; after a refusal 6 hours at once. |
 | [FMI](https://en.ilmatieteenlaitos.fi/open-data-manual-fmi-wfs-services) (SILAM) | 20 000 downloads a day for its open data service; the THREDDS server states no limit. | Every 6 hours. |
 | [MyMemory](https://mymemory.translated.net/doc/usagelimits.php) | 5 000 characters a day. | Every text is translated once. |
 | MeteoAlarm, WMO, IMS, meteoinfo.ru, kktcmeteor.org | No limit found on the pages read; our own ceiling is 60 requests a minute and 1 000 a day. | One feed or page for all places of a source, every 15 to 60 minutes. |
@@ -102,7 +102,11 @@ A quarter of every limit is kept in reserve: past 75 % nothing is asked until th
 in use are served. The readers keep the last data, then see that the source is silent. `weather_quota_used_ratio{host}` is the used share,
 `weather_requests_total{host}` counts the requests. The counters live in memory: a restart forgets them.
 
-After `429 Too Many Requests` the whole host is left alone for `Retry-After`, or two minutes.
+After `429 Too Many Requests`, or `503` with `Retry-After`, the whole host is left alone as long as it says, two minutes at least; after `401` or `403` for an hour.
+
+Requests to one service go one after another: 0.3 seconds apart to Open-Meteo and for the parts of a radar file, 0.5 to the translator, 2 seconds to the others, up to half as much again at random. A poll comes up to 45 seconds
+later than its interval, a random number each time, so that the sources are not asked all at once. A file at a fixed address (feeds, WMO, IMS, the stations of Cyprus) is asked for with `If-None-Match` and
+`If-Modified-Since`: an unchanged one is answered `304` without its body. The exporter names itself in `User-Agent`: a service that is unhappy can say so instead of blocking an unknown program.
 
 With `IDLE_SECONDS=86400` only the places with users are polled at the normal pace. The reader says who asks:
 

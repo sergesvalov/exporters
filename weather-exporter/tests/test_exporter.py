@@ -29,6 +29,8 @@ sys.path.insert(0, os.path.dirname(HERE))
 
 import weather_exporter as wx  # noqa: E402
 
+wx.GAPS, wx.GAP, wx.SPREAD = {}, 0, 0  # the tests of the pace set their own
+
 
 def sample(name):
     with open(os.path.join(HERE, name), encoding="utf-8") as fh:
@@ -1455,8 +1457,8 @@ class GaugesOfCyprus(unittest.TestCase):
     def test_asked_seldom_and_gently(self):
         now, asked, answers = [self.AT + 300], [], []
 
-        def fetch(known):
-            asked.append(known)
+        def fetch():
+            asked.append(1)
             answer = answers.pop(0)
             if isinstance(answer, Exception):
                 raise answer
@@ -1465,28 +1467,17 @@ class GaugesOfCyprus(unittest.TestCase):
         def refused(code):
             return urllib.error.HTTPError("http://x", code, "no", None, None)
         g = wx.Gauges(lambda: now[0], fetch)
-        answers += [(self.PAGE, {"If-None-Match": "1"}), (None, {"If-None-Match": "1"}), OSError("down"), OSError("down"), refused(403), (None, {})]
+        answers += [self.PAGE, self.PAGE, OSError("down"), OSError("down"), refused(403), self.PAGE]
         with redirect_stdout(StringIO()):
             self.assertEqual([g.step() for _ in range(5)], [600, 600, 1200, 2400, 6 * 3600])
-        self.assertEqual(asked[1:3], [{"If-None-Match": "1"}] * 2)
         self.assertIsNotNone(g.failing_since)
-        self.assertEqual(len(g.document()["readings"]), 3, "not changed or not answered: what we have stays")
+        self.assertEqual(len(g.document()["readings"]), 3, "the same or not answered: what we have stays")
         now[0] += 4 * 3600
         self.assertEqual((g.step(), g.failing_since, g.document()["readings"]), (600, None, []))
 
-    def test_the_file_is_not_sent_twice(self):
-        class Answer(BytesIO):
-            headers = {"ETag": '"a"', "Last-Modified": "Wed, 30 Dec 2026 07:45:05 GMT"}
-        with unittest.mock.patch.object(wx.urllib.request, "urlopen", return_value=Answer(b"x")) as opened:
-            text, known = wx.Gauges.ask({})
-            self.assertEqual((text, known), ("x", {"If-None-Match": '"a"', "If-Modified-Since": "Wed, 30 Dec 2026 07:45:05 GMT"}))
-            opened.side_effect = urllib.error.HTTPError("http://x", 304, "not modified", None, None)
-            self.assertEqual(wx.Gauges.ask(known), (None, known))
-            self.assertEqual(opened.call_args[0][0].get_header("If-none-match"), '"a"')
-
     def test_the_town_now(self):
         now = [self.AT + 300]
-        g = wx.Gauges(lambda: now[0], lambda known: (self.PAGE, {}))
+        g = wx.Gauges(lambda: now[0], lambda: self.PAGE)
         g.step()
         self.assertEqual(g.now_at("PAPHOS", 15.6)["temperature"], 17)
         self.assertIsNone(g.now_at("PAPHOS", 30), "too far from the forecast: broken")
@@ -1500,6 +1491,42 @@ class GaugesOfCyprus(unittest.TestCase):
             self.assertEqual('source="gauges"' in places.silence(), gauges is not None)
         now[0] += 3600
         self.assertIsNone(g.now_at("PAPHOS", 15.6), "an old one is not now")
+
+
+class GentleRequests(unittest.TestCase):
+    """The sources are free: they are not asked in bursts, at the same second or again for what we have."""
+
+    def test_one_after_another(self):
+        now, hosts, waits = [100.0], None, []
+        hosts = wx.Hosts(lambda: now[0])
+        with unittest.mock.patch.object(wx, "GAP", 2), unittest.mock.patch.object(wx, "GAPS", {"open-meteo.com": 0.5}):
+            for address in ("a.org", "a.org", "a.org", "b.org", "api.open-meteo.com", "marine-api.open-meteo.com"):
+                hosts.turn(address, lambda s, address=address: waits.append((address, s)))
+        self.assertEqual([a for a, _ in waits], ["a.org", "a.org", "marine-api.open-meteo.com"], "the first of a service goes at once, its names share the queue")
+        self.assertTrue(2 <= waits[0][1] <= 3 and 4 <= waits[1][1] <= 6 and 0.5 <= waits[2][1] <= 0.75)
+
+    def test_not_at_the_same_second(self):
+        with unittest.mock.patch.object(wx, "SPREAD", 0.1):
+            self.assertTrue(all(0 <= wx.spread(86400) <= 45 and 0 <= wx.spread(60) <= 6 for _ in range(50)))
+            self.assertGreater(len({wx.spread(900) for _ in range(10)}), 5)
+
+    def test_an_unchanged_file_is_not_sent_again(self):
+        class Answer(BytesIO):
+            headers = {"ETag": '"a"', "Last-Modified": "Wed, 30 Dec 2026 07:45:05 GMT"}
+        same = urllib.error.HTTPError("http://x", 304, "not modified", None, None)
+        with unittest.mock.patch.object(wx, "FILES", {}), unittest.mock.patch.object(wx.urllib.request, "urlopen", side_effect=[Answer(b"x"), same, Answer(b"y"), Answer(b"z")]) as opened:
+            self.assertEqual([wx.http_read("http://x/file.xml", "*/*", None, "utf-8") for _ in range(3)], ["x", "x", "y"])
+            self.assertEqual([c[0][0].get_header("If-none-match") for c in opened.call_args_list], [None, '"a"', '"a"'])
+            wx.http_read("http://x/?q=1", "*/*", None, "utf-8")
+            self.assertEqual(list(wx.FILES), ["http://x/file.xml"], "answers to questions are not kept")
+
+    def test_a_refusal_is_respected(self):
+        for code, headers, pause in ((403, {}, 3600), (401, {}, 3600), (503, {"Retry-After": "600"}, 600), (429, {}, 120), (503, {}, 0), (404, {}, 0)):
+            hosts = wx.Hosts(lambda: 1000.0)
+            with unittest.mock.patch.object(wx, "HOSTS", hosts), unittest.mock.patch.object(wx, "http_read", side_effect=urllib.error.HTTPError("http://x", code, "no", headers, None)):
+                with self.assertRaises(urllib.error.HTTPError):
+                    wx.http_get("http://x.org/a")
+            self.assertEqual(hosts.until.get("x.org", 1000) - 1000, pause, code)
 
 
 class HugeAnswers(unittest.TestCase):

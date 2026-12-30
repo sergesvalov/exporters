@@ -35,6 +35,7 @@ import html
 import json
 import math
 import os
+import random
 import re
 import select
 import socket
@@ -53,7 +54,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
-__version__ = "1.26.0"
+__version__ = "1.27.0"
 
 
 def load_config(path):
@@ -161,6 +162,11 @@ OWN_LIMIT = ((MINUTE, 60), (DAY, 1000))  # our own ceiling where the service sta
 QUOTA_STOP = 0.75  # nobody is served past this share of a limit
 QUOTA_IDLE = 0.4  # and the places without users past this one
 QUOTA_ARCHIVE = 0.3  # the archive of past years is filled only below this one
+GAPS = {"open-meteo.com": 0.3, "agromet.dom.org.cy": 0.3, "api.mymemory.translated.net": 0.5}  # seconds between two requests to one service: parts of one answer
+GAP = 2.0  # and to any other
+SPREAD = 0.1  # a poll comes later by a random part of its interval up to this share, SPREAD_MOST seconds at most: not everything at once, not at the same second
+SPREAD_MOST = 45
+REFUSED_SECONDS = 3600  # after "401" or "403" the host is left alone this long: asking again only makes it worse
 PAUSE_SECONDS = 120  # after "429 too many requests" the whole host is left alone this long, or as long as it says
 
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
@@ -1314,11 +1320,16 @@ def cost(host, url):
     return 1
 
 
+def spread(seconds):
+    return random.uniform(0, min(SPREAD_MOST, seconds * SPREAD))
+
+
 class Hosts:
     """Requests sent to every service: how much of its limits is used, and who asked to wait (429). Kept in memory."""
 
     def __init__(self, clock=time.time):
         self.clock, self.lock, self.sent, self.until = clock, threading.Lock(), {}, {}
+        self.turns = {}  # host -> when the next request may go
         self.windows = {}  # (host, seconds) -> [number of the window, used in it, used in the one before]
         self.reader = threading.local()  # .idle: this thread asks for a place without users
 
@@ -1350,6 +1361,16 @@ class Hosts:
                 self.windows[host, seconds][1] += price
             self.sent[host] = self.sent.get(host, 0) + 1
 
+    def turn(self, address, sleep=time.sleep):
+        """Requests to one service go one after another with a short pause, whichever threads they come from."""
+        host = self.name(address)
+        with self.lock:
+            now = self.clock()
+            at = max(now, self.turns.get(host, 0))
+            self.turns[host] = at + GAPS.get(host, GAP) * random.uniform(1, 1.5)
+        if at > now:
+            sleep(at - now)
+
     def wait(self, host, retry_after):
         seconds = int(retry_after) if str(retry_after or "").isdigit() else PAUSE_SECONDS
         with self.lock:
@@ -1370,22 +1391,39 @@ HOSTS = Hosts()
 def http_get(url, accept="application/json", timeout=None, encoding="utf-8"):
     host = urllib.parse.urlsplit(url).netloc
     HOSTS.ask(host, url)
+    HOSTS.turn(host)
     try:
         return http_read(url, accept, timeout, encoding)
     except urllib.error.HTTPError as e:
-        if e.code == 429:
-            HOSTS.wait(host, e.headers.get("Retry-After") if e.headers else None)
+        later = e.headers.get("Retry-After") if e.headers else None
+        if e.code == 429 or e.code == 503 and later:
+            HOSTS.wait(host, later)
+        elif e.code in (401, 403):
+            HOSTS.wait(host, str(REFUSED_SECONDS))
         raise
 
 
+FILES = {}  # address of a file -> (headers that ask "has it changed?", its text): an unchanged one is not sent again
+
+
 def http_read(url, accept, timeout, encoding):
+    known, text = FILES.get(url, ({}, None))
     req = urllib.request.Request(url, headers={"User-Agent": f"weather-exporter/{__version__} (+https://github.com/sergesvalov/exporters)",
-                                               "Accept": accept, "Accept-Encoding": "gzip"})
-    with urllib.request.urlopen(req, timeout=timeout or REQUEST_TIMEOUT) as resp:
-        body = short_enough(resp.read(MAX_BODY + 1))
-        if resp.headers.get("Content-Encoding") == "gzip":
-            body = short_enough(gzip.GzipFile(fileobj=io.BytesIO(body)).read(MAX_BODY + 1))
-        return body.decode(encoding)
+                                               "Accept": accept, "Accept-Encoding": "gzip", **known})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout or REQUEST_TIMEOUT) as resp:
+            body = short_enough(resp.read(MAX_BODY + 1))
+            if resp.headers.get("Content-Encoding") == "gzip":
+                body = short_enough(gzip.GzipFile(fileobj=io.BytesIO(body)).read(MAX_BODY + 1))
+            text = body.decode(encoding)
+            marks = {k: resp.headers.get(v) for k, v in (("If-None-Match", "ETag"), ("If-Modified-Since", "Last-Modified")) if resp.headers.get(v)}
+    except urllib.error.HTTPError as e:
+        if e.code != 304 or text is None:
+            raise
+        return text
+    if marks and "?" not in url:  # an address with a question is computed anew every time
+        FILES[url] = marks, text
+    return text
 
 
 def short_enough(body):
@@ -1802,6 +1840,7 @@ class RemoteFile:
 
     def fetch(self, start, end):
         HOSTS.ask(urllib.parse.urlsplit(self.url).netloc, self.url)
+        HOSTS.turn(urllib.parse.urlsplit(self.url).netloc)
         req = urllib.request.Request(self.url, headers={"User-Agent": f"weather-exporter/{__version__} (+https://github.com/sergesvalov/exporters)",
                                                         "Range": f"bytes={start}-{end - 1}"})
         with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
@@ -2717,12 +2756,12 @@ class Poller:
                 src.lines, src.meta, src.data = m.lines, m.meta, data
                 if src.name == "forecast":
                     self.remember_temperature(data)
-                src.ok, src.success_at, src.next_at = True, now, now + src.interval
+                src.ok, src.success_at, src.next_at = True, now, now + src.interval + spread(src.interval)
                 src.failures, src.failing_since = 0, None
         except Exception as e:  # network, HTTP or format errors: keep the last good data for a while
             with self.lock:
                 # a refusal ("too many requests") is respected longer than a broken connection
-                longest = max(src.interval, 3600) if getattr(e, "code", None) == 429 else src.interval
+                longest = max(src.interval, 3600) if getattr(e, "code", None) in (401, 403, 429) else src.interval
                 src.ok, src.next_at = False, now + min(longest, RETRY_SECONDS * 2 ** min(src.failures, 10))
                 src.errors, src.failures = src.errors + 1, src.failures + 1
                 src.failing_since = now if src.failing_since is None else src.failing_since
@@ -2890,35 +2929,20 @@ class Gauges:
     """All stations are one small file. It is asked once in ten minutes, and sent again only when it has changed."""
 
     def __init__(self, clock=time.time, fetch=None):
-        self.clock, self.fetch, self.lock = clock, fetch or self.ask, threading.Lock()
-        self.readings, self.known = {}, {}  # (station, time) -> reading; the headers of the file we have
+        self.clock, self.lock = clock, threading.Lock()
+        self.fetch = fetch or (lambda: http_get(GAUGES_URL, "application/xml, text/xml"))
+        self.readings = {}  # (station, time) -> reading
         self.failures, self.failing_since = 0, None
-
-    @staticmethod
-    def ask(known):
-        """(text, headers of the next request); text is None when the file has not changed."""
-        HOSTS.ask(urllib.parse.urlsplit(GAUGES_URL).netloc, GAUGES_URL)
-        req = urllib.request.Request(GAUGES_URL, headers={"User-Agent": f"weather-exporter/{__version__} (+https://github.com/sergesvalov/exporters)",
-                                                          "Accept": "application/xml, text/xml", **known})
-        try:
-            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
-                pairs = (("If-None-Match", "ETag"), ("If-Modified-Since", "Last-Modified"))
-                return short_enough(resp.read(MAX_BODY + 1)).decode("utf-8"), {k: resp.headers[v] for k, v in pairs if resp.headers.get(v)}
-        except urllib.error.HTTPError as e:
-            if e.code == 304:
-                return None, known
-            raise
 
     def step(self):
         """One request; returns how long to wait before the next one."""
         now = self.clock()
         try:
-            text, known = self.fetch(self.known)
-            found = [] if text is None else read_gauges(text, now)
+            found = read_gauges(self.fetch(), now)
             with self.lock:
                 self.readings.update({(r["station"], r["time"]): r for r in found})
                 self.readings = {k: r for k, r in self.readings.items() if now - r["time"] <= GAUGE_KEEP}
-            self.known, self.failures, self.failing_since = known, 0, None
+            self.failures, self.failing_since = 0, None
             return GAUGE_SECONDS
         except Exception as e:  # noqa: BLE001 - network, HTTP or format errors
             self.failures += 1
@@ -2928,7 +2952,8 @@ class Gauges:
 
     def run(self):
         while True:
-            time.sleep(self.step())
+            pause = self.step()
+            time.sleep(pause + spread(pause))
 
     def document(self):
         with self.lock:
