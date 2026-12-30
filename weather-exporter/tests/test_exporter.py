@@ -9,6 +9,7 @@ import time
 import tempfile
 import types
 import unittest
+import zlib
 import unittest.mock
 import urllib.error
 import urllib.request
@@ -1428,17 +1429,37 @@ class RadarTest(unittest.TestCase):
             self.assertEqual(radar.place("limassol")["time"], NOW + 3000, "the nearest one is silent")
 
     def test_the_rule_is_learnt(self):
-        """The rain comes an hour after a picture that sees it 20 km away and not coming here."""
+        """The rain comes an hour after a picture that sees it 18 km away and coming."""
         day, rains = 86400, 12
         seen = [(t, t % day in (43200, 45000)) for t in range(0, rains * day, 1800)]
-        looks = [(t, 20 if 39600 <= t % day < 43200 else None) for t in range(0, rains * day, 600)]
-        self.assertEqual(wx.radar_rule([([(t, 0, None, k) for t, k in looks], seen)]), (0, 0), "the first rule never warned: there is nothing to compare")
-        moving = [(t, 0, 30 if k and t // day < 10 else None, k) for t, k in looks]
-        self.assertEqual(wx.radar_rule([(moving[:5 * 144], seen[:5 * 48])]), (0, 0), "too few rains")
-        self.assertEqual(wx.radar_rule([(moving, seen)])[1], 30, "two rains more are caught by what is near")
-        always = [(t, 0, m, 20) for t, _, m, _ in moving]
-        self.assertEqual(wx.radar_rule([(always, seen)])[1], 0, "but not when it is always near")
-        self.assertEqual([wx.radar_expected((10, 15), *x) for x in ((40, 9), (0, 0), (None, 12), (None, 20), (None, None), (8, 1))], [30, 0, 30, None, None, 5])
+        looks = [(t, 18 if 39600 <= t % day < 43200 else None) for t in range(0, rains * day, 600)]
+        far = [(t, 0, 30 if k else None, k) for t, k in looks]
+        self.assertEqual(wx.radar_rule([(far, seen)]), (0, 15), "the first rule never warned: there is nothing to compare")
+        mixed = [(t, d, m, k and (10 if t // day < 10 else 18)) for t, d, m, k in far]
+        self.assertEqual(wx.radar_rule([(mixed[:5 * 144], seen[:5 * 48])]), (0, 15), "too few rains")
+        self.assertEqual(wx.radar_rule([(mixed, seen)])[1], 20, "two rains more are caught from 18 km")
+        self.assertEqual([wx.radar_expected((10, 15), *x) for x in ((40, 9), (0, 0), (None, 2), (20, 16), (45, 40), (8, 1))], [30, 0, None, 31, 35, 5])
+
+    def test_hills_are_no_rain(self):
+        hill, day = self.grid(70, 70, size=2), wx.DAY
+        pictures = [(NOW - n * 3600, hill if n % 3 == 0 else bytes(wx.RADAR_SIDE ** 2)) for n in range(60)]
+        shower = [(NOW + n, self.grid(20, 20, size=3)) for n in range(6)]
+        found = wx.ground_echoes(pictures + shower)
+        self.assertEqual(found, wx.wet_cells(hill), "the small shower was there on one day only")
+        self.assertEqual(wx.ground_echoes(pictures[:9]), set(), "too little is known yet")
+        self.assertEqual(wx.wet_cells(wx.without(found, hill)), set())
+        with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.object(wx, "DATA_DIR", folder):
+            now = [NOW - 3 * day]
+            radar = wx.Radar([self.LCPH], lambda: now[0], ask_wind=lambda: NO_WIND)
+            for n in range(12):
+                now[0] += 6 * 3600
+                radar.add("PFO", now[0], hill)
+            self.assertEqual(radar.document()["echoes"]["PFO"], sorted(found))
+            self.assertEqual(radar.state["PFO"]["wet_cells"], 0)
+            self.assertIsNone(radar.place("LCPH")["nearest_km"])
+            self.assertEqual(zlib.decompress(base64.b64decode(list(radar.rows("PFO", ".grids.jsonl.gz"))[-1][1])), hill, "the picture is kept as it came")
+            with open(os.path.join(folder, "radar", "echoes.jsonl"), encoding="utf-8") as f:
+                self.assertEqual([json.loads(line)["radar"] for line in f], ["PFO"])
 
     def test_score(self):
         report = [(i * 1800, False) for i in range(8)] + [(8 * 1800, True), (9 * 1800, True)] + [(i * 1800, False) for i in range(10, 40)]

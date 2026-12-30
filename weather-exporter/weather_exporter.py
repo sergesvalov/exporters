@@ -54,7 +54,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
-__version__ = "1.29.0"
+__version__ = "1.30.0"
 
 
 def load_config(path):
@@ -1741,8 +1741,9 @@ RADAR_PROMISE = 30  # minutes from the picture: a warning is given when the rain
 RADAR_END_REACH = 80  # km from the radar: farther the picture is too coarse to tell where a rain ends
 RADAR_END_QUIET = 30  # minutes without rain that make an end: a shorter gap is only a pause
 RADAR_END_CASES, RADAR_END_RIGHT = 20, 0.6  # after so many promises of an end at least this share must have come true, otherwise none is given
-RADAR_NEAR = 30  # km: the cautious rule also counts rain this near, wherever it goes
-RADAR_RULES = [(early, near) for near in (0, 15, 30) for early in (0, 10, 20)]  # minutes the rain is expected sooner; km from which it is expected wherever it goes
+RADAR_RULES = [(early, close) for close in (15, 10, 20) for early in (0, 10, 20)]  # minutes the rain is expected sooner; km: a farther rain is no reason for a warning yet
+RADAR_ECHO_SHARE, RADAR_ECHO_TIMES, RADAR_ECHO_DAYS = 0.05, 5, 2  # a cell is a hill when it is "wet" in so many of the pictures without rain, on several days
+RADAR_ECHO_LEARN_DAYS = 30
 RADAR_RAINS = 10  # and as many warnings: before that the first rule is kept
 RADAR_LEARN_SECONDS = 6 * 3600
 RADAR_GRACE = 30  # minutes: the airport reports only twice an hour
@@ -1938,6 +1939,25 @@ def wet_cells(grid):
     return {divmod(i, RADAR_SIDE) for i, v in enumerate(grid) if v >= RADAR_WET}
 
 
+def ground_echoes(pictures):
+    """Cells of hills and masts: they answer the radar also when there is no rain around. pictures: [(time, grid)]."""
+    found, quiet = {}, 0
+    for at, grid in pictures:
+        wet = wet_cells(grid)
+        if len(wet) < RADAR_FEW:
+            quiet += 1
+            for cell in wet:
+                found.setdefault(cell, []).append(at // DAY)
+    return {cell for cell, days in found.items() if len(days) >= max(RADAR_ECHO_TIMES, RADAR_ECHO_SHARE * quiet) and len(set(days)) >= RADAR_ECHO_DAYS}
+
+
+def without(cells, grid):
+    out = bytearray(grid)
+    for row, col in cells:
+        out[row * RADAR_SIDE + col] = 0
+    return bytes(out)
+
+
 def rain_motion(before, after, seconds):
     """(km/h to the east, km/h to the north) between two pictures, None when the rain cannot be recognised."""
     old, new = sorted(wet_cells(before)), wet_cells(after)
@@ -2106,6 +2126,7 @@ class Radar:
         self.last, self.frames, self.state, self.errors = {}, {r: [] for r in RADARS}, {}, {r: 0 for r in RADARS}
         self.ask_wind, self.wind, self.wind_at = ask_wind, [], -math.inf
         self.rule, self.learnt_at, self.ends = RADAR_RULES[0], -math.inf, {"said": 0, "right": 0}
+        self.echoes, self.echoes_at = {r: set() for r in RADARS}, -math.inf
         self.waiting = {}  # name of a file -> [when to ask, attempts made]
         self.points, self.spare, self.others = {r: {} for r in RADARS}, {r: {} for r in RADARS}, {}
         for p in points:
@@ -2150,7 +2171,22 @@ class Radar:
             task[0] = math.inf  # done; remembered, as it is announced again and again
         self.waiting = dict(list(self.waiting.items())[-50:])
 
-    def add(self, radar, at, grid):
+    def learn_echoes(self):
+        """Every six hours, from the kept pictures; every new map goes to radar/echoes.jsonl, for whoever learns from the raw pictures later."""
+        if not DATA_DIR or self.clock() - self.echoes_at < RADAR_LEARN_SECONDS:
+            return
+        self.echoes_at = self.clock()
+        for radar in RADARS:
+            found = ground_echoes((at, zlib.decompress(base64.b64decode(grid))) for at, grid in self.rows(radar, ".grids.jsonl.gz", RADAR_ECHO_LEARN_DAYS))
+            if found != self.echoes[radar]:
+                self.echoes[radar] = found
+                os.makedirs(os.path.join(DATA_DIR, "radar"), exist_ok=True)
+                with open(os.path.join(DATA_DIR, "radar", "echoes.jsonl"), "a", encoding="utf-8") as f:
+                    f.write(json.dumps({"time": int(self.echoes_at), "radar": radar, "cells": sorted(found)}, separators=(",", ":")) + "\n")
+
+    def add(self, radar, at, raw):
+        self.learn_echoes()
+        grid = without(self.echoes[radar], raw)
         kept = [f for f in self.frames[radar] if at - f[0] <= 2400]
         older = [f for f in kept if at - f[0] >= 480]
         # the picture before: in twenty minutes a shower changes beyond recognition
@@ -2166,8 +2202,8 @@ class Radar:
                                  "points": {p: {"dbz": d, "minutes": m, "nearest_km": k, "ends_in": e} for p, (d, m, k, e) in points.items()}}
         day = os.path.join(DATA_DIR, "radar", radar, time.strftime("%Y-%m-%d", time.gmtime(at)))
         os.makedirs(os.path.dirname(day), exist_ok=True)
-        # the pictures are kept too: another way of reckoning can be tried on them
-        for ending, row in ((".points.jsonl.gz", [int(at), motion, points, seen, wind]), (".grids.jsonl.gz", [int(at), base64.b64encode(zlib.compress(grid, 9)).decode()])):
+        # the pictures are kept too, as they came: another way of reckoning can be tried on them
+        for ending, row in ((".points.jsonl.gz", [int(at), motion, points, seen, wind, len(self.echoes[radar])]), (".grids.jsonl.gz", [int(at), base64.b64encode(zlib.compress(raw, 9)).decode()])):
             with gzip.open(day + ending, "at", encoding="utf-8") as f:
                 f.write(json.dumps(row, separators=(",", ":")) + "\n")
         self.forget(radar)
@@ -2192,11 +2228,11 @@ class Radar:
             if re.match(r"\d{4}-\d\d-\d\d\.", name) and name[:10] < first:
                 os.remove(os.path.join(folder, name))
 
-    def rows(self, radar):
-        """What was expected in the last RADAR_LEARN_DAYS, oldest first; a broken line ends its day."""
-        folder, first = os.path.join(DATA_DIR, "radar", radar), time.strftime("%Y-%m-%d", time.gmtime(self.clock() - RADAR_LEARN_DAYS * DAY))
+    def rows(self, radar, ending=".points.jsonl.gz", days=RADAR_LEARN_DAYS):
+        """What was expected (or the pictures) in the last days, oldest first; a broken line ends its day."""
+        folder, first = os.path.join(DATA_DIR, "radar", radar), time.strftime("%Y-%m-%d", time.gmtime(self.clock() - days * DAY))
         for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
-            if name.endswith(".points.jsonl.gz") and name[:10] >= first:
+            if name.endswith(ending) and name[:10] >= first:
                 try:
                     with gzip.open(os.path.join(folder, name), "rt", encoding="utf-8") as f:
                         yield from map(json.loads, f)
@@ -2207,7 +2243,7 @@ class Radar:
         """How the expectations over the airports came true, from their own reports."""
         out = {}
         for point, expected, seen in self.cases():
-            out[point] = {name: radar_score([(at, radar_expected(rule, m, k)) for at, _, m, k in expected], seen) for name, rule in (("moving_here", (0, 0)), ("or_near", (0, RADAR_NEAR)))}
+            out[point] = {name: radar_score([(at, radar_expected(rule, m, k)) for at, _, m, k in expected], seen) for name, rule in (("moving_here", (0, math.inf)), ("and_close", RADAR_RULES[0]))}
         return out
 
     def cases(self):
@@ -2240,7 +2276,7 @@ class Radar:
     def document(self):
         with self.lock:
             state = dict(self.state)
-        return {"radars": state, "check": self.check(), "ends": self.ends, "promise_minutes": RADAR_PROMISE, "rule": {"minutes_sooner": self.rule[0], "near_km": self.rule[1]}}
+        return {"radars": state, "check": self.check(), "ends": self.ends, "promise_minutes": RADAR_PROMISE, "rule": {"minutes_sooner": self.rule[0], "close_km": self.rule[1]}, "echoes": {r: sorted(cells) for r, cells in self.echoes.items()}}
 
     def metrics(self):
         m = Metrics()
@@ -2269,11 +2305,12 @@ def rained(weather):
 
 
 def radar_expected(rule, minutes, nearest_km):
-    """Minutes until the rain by the rule (sooner, near); rain that is near counts as half an hour away."""
-    early, near = rule
-    if minutes:
-        return max(5, minutes - early)
-    return 30 if minutes is None and nearest_km is not None and nearest_km <= near else minutes
+    """Minutes until the rain by the rule (sooner, close). Rain that comes from farther than `close` km is later than any warning: on its way half of it goes out or passes by."""
+    early, close = rule
+    if not minutes:
+        return minutes
+    minutes = max(5, minutes - early)
+    return minutes if nearest_km is None or nearest_km <= close else max(minutes, RADAR_PROMISE + 1)
 
 
 def radar_rule(cases):
