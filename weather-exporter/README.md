@@ -149,6 +149,7 @@ All of them lie in one folder; only the standard library is needed.
 | `weather_services.py` | national services, airports, stations, air quality networks |
 | `weather_radar.py` | the radars of Cyprus |
 | `weather_engine.py` | learning, a process of its own |
+| `weather_school.py`, `weather_school.json` | the neural network and what it was taught; `tools/teach_school.py` teaches it |
 
 ## Engine
 
@@ -160,7 +161,27 @@ everybody was). It learns after a start, every night at 4 and when a new station
 - **The correction of the hours.** A linear model (ridge) for all stations together and one for each, their mean. It sees how far every model is from our forecast, how much they disagree, whether it is
   warmer than in the last week, the hour, and what was left of our mistakes in the days before. It is used for a place only after 14 nights of its own and while it has been wrong by at least
   2 % less than our forecast without it in the last five weeks, every week told by what was known before it. Otherwise it is off, by itself.
-- 20 stations, 30 December 2026, temperature by the hour a day ahead: Open-Meteo 1.17°, ours 0.93°, with the engine 0.90°. Boosted trees and a small neural network gave the same and need libraries.
+- 20 stations, 30 December 2026, temperature by the hour a day ahead: Open-Meteo 1.17°, ours 0.93°, with the engine 0.90°.
+
+### School
+
+`weather_school.py` is the neural network: one layer, plain Python, taught once on years of forecasts and shipped as `weather_school.json` (15 airports, 125 KB). It corrects two things:
+
+- the temperature of an hour: two networks of 16 neurons for each airport; the mean with the linear engine goes through the same gate as before;
+- the chance of rain of a day (`chances.net`): three networks of 10 neurons for 14 airports, from the amounts of six models and the season. The mean with the chance people would see otherwise is used
+  where it was at least 5 % better (Brier) on the last days of the airport itself.
+
+Every night the engine decides where it helps. Without the file or for another airport everything works as before.
+
+Taught until 31 August 2026 and checked on the 35 days to 30 December 2026, mean mistake a day ahead, 15 airports: Open-Meteo 1.20°, ours 0.99°, linear engine 0.95°, with the network 0.93°. Rain, three
+half-years it had not seen: the Brier score is 10–12 % lower.
+
+To teach it again, about once a year (needs numpy; leave the last four months out, the engine checks the network on them):
+
+```sh
+python tools/teach_school.py fetch school --config config.json --since 2024-03-01 --until 2027-08-31   # about an hour: one request at a time
+python tools/teach_school.py teach school --until 2027-08-31                                          # less than a minute
+```
 
 `GET /api/engine` returns the last night: `at`, `nights` of `needed`, `places`: `open_meteo`, `ours`, `engine` (mean mistakes, °C), `used`, and `week_before`, the same three a week earlier.
 Metrics: `weather_engine_last_night_timestamp_seconds`, `weather_forecast_error_degrees{place,by}`.

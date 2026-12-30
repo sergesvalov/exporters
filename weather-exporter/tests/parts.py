@@ -8,9 +8,10 @@ import weather_common  # noqa: E402
 import weather_exporter  # noqa: E402
 import weather_forecast  # noqa: E402
 import weather_radar  # noqa: E402
+import weather_school  # noqa: E402
 import weather_services  # noqa: E402
 
-PARTS = (weather_exporter, weather_radar, weather_forecast, weather_services, weather_common)
+PARTS = (weather_exporter, weather_radar, weather_forecast, weather_school, weather_services, weather_common)
 
 
 class Parts:

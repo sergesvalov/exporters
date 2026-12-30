@@ -9,9 +9,10 @@ import time
 import urllib.parse
 
 from weather_common import (
-    AIR_DAILY, ARCHIVE_YEARS, DATA_DIR, DAY, DUST_HIGH, ENSEMBLE_URL, FORECAST_DAYS, FORECAST_HOURS, FORECAST_URL, H, HOME, HOSTS, Metrics,
+    AIR_DAILY, AMOUNT_TRACE, ARCHIVE_YEARS, DATA_DIR, DAY, DUST_HIGH, ENSEMBLE_URL, FORECAST_DAYS, FORECAST_HOURS, FORECAST_URL, H, HOME, HOSTS, Metrics,
     PAST_FORECASTS_URL, PAST_METAR_URL, QUOTA_ARCHIVE, STATIONS, SYNOP_URL, TAUGHT, Values, average, column, country_of, http_get, keep, kilometres,
-    local_date_of, local_ts, log, number, read_kept, scaled, waves)
+    local_date_of, local_ts, log, logistic, mean_amount, number, read_kept, scaled, waves)
+from weather_school import net_chance, with_school
 from weather_services import synop_reports
 
 
@@ -315,8 +316,6 @@ ARCHIVE_HOURLY = ("temperature_2m", "relative_humidity_2m", "precipitation", "we
 LEARN_RADIUS = 20  # km from the place to the thermometer
 RAIN_RADIUS = 30  # km to the airport whose reports of rain are counted: the habits of a model are alike farther than the temperature
 WET = 1  # mm a day: the model promises rain
-AMOUNT_MODELS = 4  # the rain of a day is the mean of so many models at least
-AMOUNT_TRACE = 0.03  # mm: below it one amount is as good as another
 FRESH_HOURS = 6  # what the thermometer has just shown says something about so many hours ahead
 FRESH_ODD = 10  # degrees: such a difference is a broken reading
 RAIN_CASES = 10  # days with the same promise
@@ -491,19 +490,9 @@ def fresh_hours(fresh, stations):
 
 
 # --- The chance of rain as it has been: "90 %" of a model is not ninety cases of a hundred ----------------------
-def logistic(x):
-    return 1 / (1 + math.exp(-max(-30.0, min(30.0, x))))
-
-
 def chance_by_amount(curve, mm):
     """%, None without a curve or an amount."""
     return None if not curve or mm is None else round(100 * logistic(curve[0] + curve[1] * math.log(mm + AMOUNT_TRACE)))
-
-
-def mean_amount(amounts):
-    """mm a day, the mean of the models; None when too few of them speak."""
-    found = [max(0.0, v) for v in amounts if v is not None]
-    return average(found) if len(found) >= AMOUNT_MODELS else None
 
 
 def chance_of(table, chance):
@@ -520,9 +509,13 @@ def rain_chances(tables, hourly, daily, models=None, offset=0):
         h["chance"], h["chance_half"] = (chance_of(tables.get(k), h["precipitation_probability"]) for k in ("hour", "half"))
     for d in daily[:CHANCE_DAYS]:
         i = rows_.get(d.get("date"))
-        mm = None if i is None else mean_amount([d.get("precipitation"), *(column(models, f"precipitation_sum_{m}", i) for m in (*COMPARED, *EXTRA))])
-        by_amount = chance_by_amount(tables.get("amount"), mm)
+        amounts = [d.get("precipitation"), *(None if i is None else column(models, f"precipitation_sum_{m}", i) for m in (*COMPARED, *EXTRA))]
+        by_amount = chance_by_amount(tables.get("amount"), mean_amount(amounts))
         d["chance"] = chance_of(tables.get("day"), d["precipitation_probability"])
+        by_net = net_chance(tables.get("net"), amounts, d.get("date"))
+        if by_net is not None:
+            others = [x for x in (by_amount, d["chance"], d["precipitation_probability"]) if x is not None]
+            by_amount = round((by_net + others[0]) / 2) if others else round(by_net)
         if by_amount is not None:  # a day is not drier than its wettest hour, counted from another forecast
             d["chance"] = max(by_amount, *(h["chance"] or 0 for h in hourly if h.get("time") and local_date_of(h["time"], offset) == d["date"]), 0)
 
@@ -533,12 +526,15 @@ CHANCE_DAYS = 4  # a promise for a later day comes true less often than the coun
 ENGINE_MOST = 3  # degrees: a larger correction is a mistake of the engine itself
 
 
-def engine_correction(engine, each, ours, hour):
+def engine_correction(engine, each, ours, hour, date):
     """What weather_engine.py adds to our forecast of an hour. each: the models without their usual mistakes, None = it says nothing. The features are those of Pupil.features."""
     middle = average([t for t in each if t is not None])
     each = [middle if t is None else t for t in each]
     features = [*(t - ours for t in each), math.sqrt(average([(t - middle) ** 2 for t in each])), 0.0 if engine["level"] is None else ours - engine["level"]]
-    return max(-ENGINE_MOST, min(ENGINE_MOST, engine["base"][hour] + sum(w * f for w, f in zip(engine["weights"], features))))
+    found = engine["base"][hour] + sum(w * f for w, f in zip(engine["weights"], features))
+    if engine.get("school"):
+        found = with_school(engine["school"], found, [*features, *engine["late"][hour]], date)
+    return max(-ENGINE_MOST, min(ENGINE_MOST, found))
 
 
 def own_hours(learnt, models, hourly, offset):
@@ -555,7 +551,7 @@ def own_hours(learnt, models, hourly, offset):
         if len(found) >= 3:
             ours = sum(v * w for v, w in found) / sum(w for _, w in found)
             if engine:
-                ours += engine_correction(engine, [None if said.get(m) is None else said[m] - bias[hour] for m, (bias, _) in engine["models"].items()], ours, hour)
+                ours += engine_correction(engine, [None if said.get(m) is None else said[m] - bias[hour] for m, (bias, _) in engine["models"].items()], ours, hour, local_date_of(row["time"], offset))
             out.append({"time": row["time"], "temperature": round(ours, 1)})
     return out
 

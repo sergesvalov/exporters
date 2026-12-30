@@ -24,11 +24,11 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import weather_common as wx
-from weather_common import DAY, ENGINE_DB, HOME, PLACES, RADAR, STATIONS, average, column, log, place_info, read_kept
+from weather_common import DAY, ENGINE_DB, HOME, PLACES, RADAR, STATIONS, AMOUNT_TRACE, average, column, log, logistic, mean_amount, place_info, read_kept
 from weather_forecast import (
-    AMOUNT_TRACE, EXTRA, FRESH_HOURS, LEARN_DAYS, LEARN_FROM, RAIN_RADIUS, SNOWY, WET, along, chance_by_amount, chance_of, logistic, mean_amount,
-    nearest, thermometers)
+    EXTRA, FRESH_HOURS, LEARN_DAYS, LEARN_FROM, RAIN_RADIUS, SNOWY, WET, along, chance_by_amount, chance_of, nearest, thermometers)
 from weather_radar import RADARS, RADAR_FEW, RADAR_PROMISE, RADAR_RULES, radar_expected, wet_cells
+from weather_school import net_chance, taught, with_school
 
 TEAMS = (LEARN_FROM, (*LEARN_FROM, EXTRA[0]), (*LEARN_FROM, *EXTRA))
 FULL_DAY, FULL_DAY_SYNOP = 20, 7  # hours with a report in a day; many stations report once in three hours
@@ -241,16 +241,18 @@ def amount_curve(cases):
 
 
 # --- The chance of rain -----------------------------------------------------------------------------------------------
-def chance_lessons(hourly, reports, zone):
+def chance_lessons(hourly, reports, zone, station=""):
     """{hour, half, day: table}: for an hour, for half a day and for a day; None where counting has not been better than the model itself.
-    amount: the curve of the day by the rain of all the models, None where it has not been better still."""
-    said, seen, amounts = {}, {}, {}
+    amount: the curve of the day by the rain of all the models, None where it has not been better still.
+    net: the network of weather_school.json for this airport, there when its mean with what people would see otherwise has been better again."""
+    said, seen, amounts, school = {}, {}, {}, taught("rain", station)
     for i, when in enumerate(hourly.get("time") or []):
         for m in (*LEARN_FROM, *EXTRA):
             mm = column(hourly, f"precipitation_previous_day1_{m}", i)
             if mm is not None:
                 amounts.setdefault(when[:10], {}).setdefault(m, []).append(mm)
-    amounts = {d: mean_amount([sum(v) for v in x.values() if len(v) >= 23]) for d, x in amounts.items()}
+    by_model = {d: [sum(v) if len(v := x.get(m, ())) >= 23 else None for m in (*LEARN_FROM, *EXTRA)] for d, x in amounts.items()}
+    amounts = {d: mean_amount(x) for d, x in by_model.items()}
     for when, p in zip(hourly.get("time") or [], hourly.get("probability") or []):
         if p is not None:  # stamped with the end of its hour
             at = datetime.strptime(when, "%Y-%m-%dT%H:%M") - timedelta(hours=1)
@@ -265,13 +267,14 @@ def chance_lessons(hourly, reports, zone):
             parts.setdefault((key[0], key[1] // length), []).append(key)
         cases = [(part[0], max(said[k] for k in keys), any(seen[k] for k in keys)) for part, keys in parts.items() if len(keys) >= length * FULL_DAY / 24]
         dates = sorted({d for d, *_ in cases})
-        raw, counted, table, together, curve = [], [], [], [], None
+        raw, counted, table, together, curve, tables, curves = [], [], [], [], None, {}, {}
         rained_on = [(d, amounts[d], y) for d, _, y in cases if name == "day" and amounts.get(d) is not None]
         for i, date in enumerate(dates[CHANCE_FIRST:]):
             if i % 7 == 0:
                 table = chance_table([(p, y) for d, p, y in cases if d < date], more)
                 past = [(mm, y) for d, mm, y in rained_on if d < date]
                 curve = amount_curve(past) if len(past) >= CHANCE_FIRST else None
+            tables[date], curves[date] = table, curve
             for _, p, y in (c for c in cases if c[0] == date):
                 raw.append((p / 100 - y) ** 2)
                 counted.append((chance_of(table, p) / 100 - y) ** 2)
@@ -281,12 +284,23 @@ def chance_lessons(hourly, reports, zone):
         proven = len(dates) >= CHANCE_FIRST + CHECKED_DAYS and sum(counted) < CHANCE_BETTER * sum(raw)
         out[name] = whole if proven and whole[0][1] <= CHANCE_DRY else None
         if name == "day":
-            out["amount"] = None
+            out["amount"], out["net"] = None, None
             if len(dates) >= CHANCE_FIRST + CHECKED_DAYS and len(together) == len(raw):
                 shown = sum(counted) if out["day"] else sum(raw)  # what people would see otherwise
                 curve = amount_curve([c[1:] for c in rained_on])
                 if curve and sum(together) < CHANCE_BETTER * shown and chance_by_amount(curve, 0) <= CHANCE_DRY:
                     out["amount"] = curve
+            if school and len(dates) >= CHANCE_FIRST + CHECKED_DAYS:
+                def usual(date, p, now=False):
+                    """What people would see without the network, %."""
+                    if out["amount"]:
+                        return chance_by_amount(out["amount"] if now else curves[date], 0.0 if now else amounts[date])
+                    return chance_of(whole if now else tables[date], p) if out["day"] else p
+                checked = [(usual(d, p), net_chance(school, by_model[d], d), y) for d, p, y in cases if d in curves and amounts.get(d) is not None]
+                before, after = (sum((said / 100 - y) ** 2 for said, y in rows) for rows in ([(a, y) for a, _, y in checked], [((a + b) / 2, y) for a, b, y in checked]))
+                dry = (usual(None, 0, now=True) + net_chance(school, [0.0] * len(MODELS), dates[-1])) / 2
+                if len(checked) >= CHECKED_DAYS and after < CHANCE_BETTER * before and dry <= CHANCE_DRY:
+                    out["net"] = school
     return out
 
 
@@ -424,7 +438,7 @@ def study(pupils):
             for n, h, x, y in p.rows:
                 if start <= first(p.days[n]) < end:
                     ours = p.ours[n][h][1]
-                    said[p.station].append((p.days[n], h, round(ours + y, 1), p.said[p.days[n]][h][0], round(ours, 2), round(ours + value_of(models[p.station], x), 2)))
+                    said[p.station].append((p.days[n], h, round(ours + y, 1), p.said[p.days[n]][h][0], round(ours, 2), round(ours + with_school(taught("temperature", p.station), value_of(models[p.station], x), x, p.days[n]), 2)))
     models = learn(last + timedelta(days=1))
     for p in pupils:
         rows = said[p.station]
@@ -440,8 +454,11 @@ def engine_doc(pupil, model):
     weights, constant = model
     k = len(MODELS) + 2  # features that come from the forecast
     level = pupil.level(n)
-    base = [round(constant + sum(w * f for w, f in zip(weights[k:], [*day_shape(h), *pupil.left(n, h)])), 3) for h in range(24)]
-    return {"models": dict(zip(MODELS, pupil.usual(n))), "weights": [round(w, 4) for w in weights[:k]], "level": None if level is None else round(level, 2), "base": base}
+    late = [[*day_shape(h), *pupil.left(n, h)] for h in range(24)]
+    base = [round(constant + sum(w * f for w, f in zip(weights[k:], x)), 3) for x in late]
+    school = taught("temperature", pupil.station)
+    return {"models": dict(zip(MODELS, pupil.usual(n))), "weights": [round(w, 4) for w in weights[:k]], "level": None if level is None else round(level, 2), "base": base,
+            **({"school": school, "late": [[round(v, 3) for v in x] for x in late]} if school else {})}
 
 
 # --- The database -----------------------------------------------------------------------------------------------------
@@ -482,7 +499,7 @@ def learn_place(place, read):
     stations, airport = thermometers(place), nearest(place, RAIN_RADIUS, False)
     out = {}
     if airport and (found := read(airport)):
-        out.update(rain=found[0]["rain"], snow=found[0]["snow"], chances=chance_lessons(found[2]["hourly"], found[3], place["timezone"]))
+        out.update(rain=found[0]["rain"], snow=found[0]["snow"], chances=chance_lessons(found[2]["hourly"], found[3], place["timezone"], airport["id"]))
     for s in stations:
         if found := read(s):
             out.update({k: found[0][k] for k in ("station", "days", "error", "open_meteo", "models", "hours", "fresh")}, seen=found[1])

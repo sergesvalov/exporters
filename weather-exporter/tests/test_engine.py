@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from parts import wx  # noqa: E402
 import weather_engine as we  # noqa: E402
+import weather_school as ws  # noqa: E402
 
 DAYS, FIRST = 95, datetime(2026, 9, 1)
 NOW = (FIRST + timedelta(days=DAYS)).replace(tzinfo=timezone.utc).timestamp()
@@ -103,6 +104,63 @@ class EngineTest(unittest.TestCase):
         one = lambda h: wx.own_hours(h, {"time": models["time"], **said}, [{"time": at, "temperature": 20.0}], 0)[0]["temperature"]  # noqa: E731
         self.assertAlmostEqual(one(wild) - one(plain), wx.ENGINE_MOST, delta=0.11)
         self.assertTrue(doc)
+
+    def test_the_school_is_used_where_it_helps(self):
+        """The network joins the linear model, the exporter reckons the same, and without the file everything works as before."""
+        signs = 17  # those of Pupil.features and two of the season
+        flat = {"mean": [0] * signs, "width": [1] * signs, "nets": [{"into": [[0] * signs], "shift": [0], "out": [0], "line": [0] * signs, "start": 2.0}]}
+        pupil = we.Pupil("AAAA", *(lambda f, r: (f, we.hours_seen(r, "UTC")))(*self.month()))
+        model, n, temps = we.study([pupil])["AAAA"]["model"], len(pupil.days), [20.0, 19.0, 21.5, 19.5, 20.5, 20.0]
+        each, ours = pupil.mean(pupil.usual(n), temps, 14)
+        plain = wx.engine_correction(we.engine_doc(pupil, model), each, ours, 14, "2026-12-05")
+        with unittest.mock.patch.object(ws, "read_school", lambda: {"temperature": {"AAAA": flat}}):
+            doc = json.loads(json.dumps(we.engine_doc(pupil, model)))
+            self.assertAlmostEqual(wx.engine_correction(doc, each, ours, 14, "2026-12-05"), (plain + 2) / 2, delta=0.01)
+            self.assertAlmostEqual(ws.with_school(ws.taught("temperature", "AAAA"), 1.0, pupil.features(n, 14, each, ours), "2026-12-05"), 1.5)
+            self.assertEqual(ws.with_school(ws.taught("temperature", "BBBB"), 1.0, [], "2026-12-05"), 1.0, "another airport")
+            self.assertGreater(we.study([pupil])["AAAA"]["engine"], 0.5, "a network that is wrong by two degrees is seen in the check")
+
+    def month(self):
+        self.keep("AAAA", world(1, True))
+        return we.kept("AAAA", "UTC", NOW)
+
+    def test_the_network_of_the_rain_has_to_prove_itself(self):
+        days = [datetime(2026, 9, 1) + timedelta(days=d) for d in range(100)]
+        wet = lambda t: t.toordinal() * 7 % 10 < 3  # noqa: E731
+        times = [d + timedelta(hours=h) for d in days for h in range(24)]
+        hourly = {"time": [t.strftime("%Y-%m-%dT%H:%M") for t in times], "probability": [60] * len(times),
+                  **{f"precipitation_previous_day1_{m}": [0.02 if m != "gfs_seamless" else 0.2 if wet(t) else 0 for t in times] for m in we.LEARN_FROM}}  # only GFS knows it, by a little
+        reports = {t.strftime("%Y-%m-%d %H:%M"): [10, "-RA" if wet(t) and t.hour == 5 else ""] for t in times}
+        line = [0, 0, 0, 5, *[0] * 7]  # the amount of GFS
+        school = lambda sign: {"rain": {"AAAA": {"mean": [0] * 11, "width": [1] * 11, "nets": [{"into": [[0] * 11], "shift": [0], "out": [0], "line": [sign * v for v in line], "start": 2.0}]}}}  # noqa: E731
+        with unittest.mock.patch.object(ws, "read_school", lambda: school(1)):
+            table = we.chance_lessons(hourly, reports, "UTC", "AAAA")
+            self.assertTrue(table["net"])
+            self.assertIsNone(we.chance_lessons(hourly, reports, "UTC", "BBBB")["net"])
+        with unittest.mock.patch.object(ws, "read_school", lambda: school(-1)):
+            self.assertIsNone(we.chance_lessons(hourly, reports, "UTC", "AAAA")["net"], "it is wrong")
+        daily = [{"date": "2026-12-01", "precipitation_probability": 60, "precipitation": 0.5}]
+        wx.rain_chances({"net": table["net"]}, [], daily, {"time": ["2026-12-01"], "precipitation_sum_ecmwf_ifs025": [0.5], "precipitation_sum_gfs_seamless": [4.8], "precipitation_sum_icon_seamless": [0.5]})
+        self.assertEqual(daily[0]["chance"], 80, "the mean of 60 and of the network, which is sure")
+        wx.rain_chances({"net": table["net"]}, [], daily, {})
+        self.assertIsNone(daily[0]["chance"], "too few models")
+
+    def test_without_the_file(self):
+        ws.read_school.cache_clear()
+        self.addCleanup(ws.read_school.cache_clear)
+        with unittest.mock.patch.object(ws, "SCHOOL_FILE", "no-such-file.json"):
+            self.assertIsNone(ws.taught("rain", "LCPH"))
+        self.assertEqual(ws.with_school(None, 1.2, [], "2026-12-05"), 1.2)
+
+    def test_what_has_been_taught(self):
+        """The file itself: every network answers sensibly."""
+        school = ws.read_school()
+        self.assertTrue(len(school["temperature"]) >= 15 and len(school["rain"]) >= 14)
+        for station, one in school["temperature"].items():
+            self.assertLess(abs(ws.nets_say(one, one["mean"])), 1, station)
+        for station, one in school["rain"].items():
+            dry, wet = (ws.net_chance(one, [mm] * 6, "2027-01-15") for mm in (0, 10))
+            self.assertTrue(wet > dry + 25 and (dry < 40 or station[0] == "U"), (station, dry, wet))  # single snowflakes: the engine leaves it out in such weather
 
     def test_nothing_to_learn_from(self):
         with contextlib.closing(we.open_db()) as db:

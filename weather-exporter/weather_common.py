@@ -14,7 +14,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-__version__ = "1.32.1"
+__version__ = "1.33.0"
 
 
 def load_config(path):
@@ -499,3 +499,17 @@ def country_of(place_id):
     """The prefix of two letters: ru-moscow -> ru; without one it is Cyprus."""
     head, dash, _ = place_id.partition("-")
     return head if dash and len(head) == 2 else ""
+
+
+AMOUNT_TRACE = 0.03  # mm: below it one amount is as good as another
+AMOUNT_MODELS = 4  # the rain of a day is the mean of so many models at least
+
+
+def logistic(x):
+    return 1 / (1 + math.exp(-max(-30.0, min(30.0, x))))
+
+
+def mean_amount(amounts):
+    """mm a day, the mean of the models; None when too few of them speak."""
+    found = [max(0.0, v) for v in amounts if v is not None]
+    return average(found) if len(found) >= AMOUNT_MODELS else None
