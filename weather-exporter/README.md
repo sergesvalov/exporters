@@ -248,8 +248,11 @@ help, each without its usual mistake of the last 30 days and weighted by how ste
 for the hour of the day (`[]` = no better than Open-Meteo by the hour). `station` is the thermometer, `days` how many past days it was checked on, `error` and `open_meteo` the mean mistakes for tomorrow
 in °C, both at the station itself. Every day is checked only by what was known before it. `null` = no station, fewer than 30 checked days, or not better than Open-Meteo by a tenth.
 
+The mistake the thermometer shows now is taken off the next six hours too, less with every hour, where the past has shown that this helps: in `own.hours`, or, when there are none, in
+`near` (`station`, `hours`), which has only these hours. Without a report of the station neither is changed.
+
 `chance` of an hour and of the next four days is how often, %, the airport within 30 km reported rain when the model gave such a `precipitation_probability`; `chance_half` of an hour is the same for half a day whose
-wettest hour is this one. `null` = no airport, too few days, or counting has not been better than the model itself. For "take an umbrella" use the probability of the model: a rainy day rarely has a certain hour.
+wettest hour is this one. `null` = no airport, too few days, or counting has not been better than the model itself. The `chance` of a day comes from the mean amount of rain of six models where that has been better still. For "take an umbrella" use the probability of the model: a rainy day rarely has a certain hour.
 
 An hour is named by its start: `time` 14:00 is 14:00-15:00. Open-Meteo stamps precipitation, its chance, snowfall and gusts with the end of the hour, so they are moved by one hour, in the metrics and in the history too.
 `snow_before` is the snow of the last 12 hours, cm, and `thaw_before` whether it was wet above zero in the last 18; `snowfall` of an hour and of a day is in cm, `snow_depth` in m.

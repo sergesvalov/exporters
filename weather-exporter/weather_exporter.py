@@ -53,7 +53,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
-__version__ = "1.24.0"
+__version__ = "1.25.0"
 
 
 def load_config(path):
@@ -1436,6 +1436,13 @@ CHANCE_PERIODS = {"hour": (1, 10), "half": (12, 4), "day": (24, 4)}  # hours; an
 CHANCE_FIRST = 30  # days
 CHANCE_DRY = 15  # %: when it "rains" more often than that on dry days, the airport counts single snowflakes, which are no weather for people
 CHANCE_BETTER = 0.95  # the counted chance is shown when its error (Brier) has been this much smaller
+AMOUNT_MODELS = 4  # the rain of a day is the mean of so many models at least
+AMOUNT_TRACE = 0.03  # mm: below it one amount is as good as another
+FRESH_HOURS = 6  # what the thermometer has just shown says something about so many hours ahead
+FRESH_PROOF = 3  # and has to have been useful in the first of them
+FRESH_CASES = 100
+FRESH_TRUST = 0.9  # it is learnt from the forecasts of the day before, today's are fresher and less wrong
+FRESH_ODD = 10  # degrees: such a difference is a broken reading
 RAIN_CASES = 10  # days with the same promise
 SNOWY = 1  # cm a day: the model promises snow
 SNOW = re.compile("SN|SG|PL")
@@ -2215,7 +2222,7 @@ def lessons(forecasts, seen, station="", hours=None, sparse=False):
     if sparse:
         seen = {d: (min(h.values()), max(h.values()), None, None) for d, h in (hours or {}).items() if len(h) >= FULL_DAY_SYNOP}
     days = [d for d in sorted(promised) if d in seen and all(len(promised[d].get(m, ())) >= 23 for m in LEARN_FROM)]
-    out = {"station": station, "days": max(0, len(days) - FIRST_DAYS), "error": None, "open_meteo": None, "models": None, "hours": None, "rain": {}, "snow": {}}
+    out = {"station": station, "days": max(0, len(days) - FIRST_DAYS), "error": None, "open_meteo": None, "models": None, "hours": None, "fresh": None, "rain": {}, "snow": {}}
     for d in days if not sparse else ():
         n = str(sum(sum(r for _, r in promised[d][m].values()) >= WET for m in LEARN_FROM))
         came, all_days = out["rain"].get(n, [0, 0])
@@ -2250,9 +2257,9 @@ def lessons(forecasts, seen, station="", hours=None, sparse=False):
     teams = [t for t in TEAMS if all(len(promised[d].get(m, ())) >= 23 for d in days for m in t)]
     (ours, theirs, learnt), team = min(((edges(t), t) for t in teams), key=lambda x: x[0][0])
     out.update(error=round(ours, 2), open_meteo=round(theirs, 2))
+    by_hour, out["fresh"] = hour_lessons(promised, hours or {}, days, team)
     if theirs - ours >= BETTER * max(1, theirs):
-        out["models"] = learnt
-        out["hours"] = hour_lessons(promised, hours or {}, days, team)
+        out["models"], out["hours"] = learnt, by_hour
     return out
 
 
@@ -2275,19 +2282,78 @@ def usual_hours(days):
 
 
 def hour_lessons(promised, hours, days, team):
-    """{error, open_meteo, models: {model: [[24 usual mistakes], weight]}} of the temperature by the hour, None when it has not been closer."""
+    """({error, open_meteo, models: {model: [[24 usual mistakes], weight]}} of the temperature by the hour, None when it has not been closer;
+    {own, model: fresh_weights} of our forecast and of Open-Meteo)."""
     miss = {m: [{h: promised[d][m][h][0] - t for h, t in hours.get(d, {}).items() if h in promised[d][m]} for d in days] for m in team}
     kept = [i for i in range(len(days)) if miss["best_match"][i] and all(miss[m][i].keys() == miss["best_match"][i].keys() for m in team)]
-    ours, theirs = [], []
+    ours, theirs = {}, {}
     for n in range(FIRST_DAYS, len(kept)):
+        midnight = datetime.fromisoformat(days[kept[n]]).toordinal() * 24
         known = {m: usual_hours([miss[m][i] for i in kept[max(0, n - USUAL_DAYS):n]]) for m in team}
         for h, x in miss["best_match"][kept[n]].items():
-            ours.append(abs(sum(w * (miss[m][kept[n]][h] - b[h]) for m, (b, w) in known.items()) / sum(w for _, w in known.values())))
-            theirs.append(abs(x))
-    if len(kept) < FIRST_DAYS + CHECKED_DAYS or average(theirs) - average(ours) < BETTER * max(1, average(theirs)):
+            ours[midnight + h] = sum(w * (miss[m][kept[n]][h] - b[h]) for m, (b, w) in known.items()) / sum(w for _, w in known.values())
+            theirs[midnight + h] = x
+    if len(kept) < FIRST_DAYS + CHECKED_DAYS:
+        return None, None
+    fresh = {"own": fresh_weights(ours), "model": fresh_weights(theirs)}
+    our, their = (average([abs(x) for x in v.values()]) for v in (ours, theirs))
+    if their - our < BETTER * max(1, their):
+        return None, fresh
+    return {"error": round(our, 2), "open_meteo": round(their, 2),
+            "models": {m: usual_hours([miss[m][i] for i in kept[-USUAL_DAYS:]]) for m in team}}, fresh
+
+
+# --- The next hours: a forecast that is wrong now is wrong the same way for a while -----------------------------
+def fresh_weights(misses):
+    """{hour: mistake} -> which part of the mistake of now is still there in 1..FRESH_HOURS hours; None unless taking it off has helped.
+    Learnt on the older half, checked on the newer one."""
+    times = sorted(misses)
+    if not times:
         return None
-    return {"error": round(average(ours), 2), "open_meteo": round(average(theirs), 2),
-            "models": {m: usual_hours([miss[m][i] for i in kept[-USUAL_DAYS:]]) for m in team}}
+    middle = times[len(times) // 2]
+
+    def part(pairs):
+        return max(0.0, min(1.0, sum(x * y for x, y in pairs) / (sum(x * x for x, _ in pairs) or 1)))
+    found, before, after = {0: 1.0}, [], []
+    for ahead in range(1, FRESH_HOURS + 1):
+        pairs = [(t, misses[t], misses[t + ahead]) for t in times if t + ahead in misses]
+        old, new = [p[1:] for p in pairs if p[0] < middle], [p[1:] for p in pairs if p[0] >= middle]
+        if len(old) < FRESH_CASES or len(new) < FRESH_CASES:
+            continue  # a station may report once in three hours
+        found[ahead] = min(FRESH_TRUST * part([p[1:] for p in pairs]), *found.values())
+        if ahead <= FRESH_PROOF:
+            w = FRESH_TRUST * part(old)
+            before += [abs(y) for _, y in new]
+            after += [abs(y - w * x) for x, y in new]
+    if not before or average(after) > (1 - BETTER) * average(before):
+        return None
+    known = sorted(found.items())
+    return [round(along(known, ahead), 2) for ahead in range(1, FRESH_HOURS + 1)]
+
+
+def along(points, x):
+    """The value at x between the points along a straight line, at the ends that of the end."""
+    if x <= points[0][0]:
+        return points[0][1]
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        if x <= x1:
+            return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+    return points[-1][1]
+
+
+def fresh_hours(fresh, stations):
+    """[{time, temperature}] of the next hours without the mistake the thermometer has just shown; [] = nothing to say.
+    fresh: {station, weights, hours} of build_api, the hours just gone are there too."""
+    seen = next((s for s in stations if s["id"] == fresh["station"] and s.get("temperature") is not None and s.get("time")), None)
+    said = [(h["time"], h["temperature"]) for h in fresh["hours"] if h["temperature"] is not None]
+    if not seen or not said or not said[0][0] <= seen["time"] <= said[-1][0]:
+        return []
+    miss = seen["temperature"] - along(said, seen["time"])
+    if abs(miss) > FRESH_ODD:
+        return []
+    weights = [*enumerate(fresh["weights"], 1), (FRESH_HOURS + 1, 0)]
+    ahead = [(t, v, (t - seen["time"]) / 3600) for t, v in said]
+    return [{"time": t, "temperature": round(v + miss * along(weights, h), 1)} for t, v, h in ahead if -1 < h < FRESH_HOURS + 1]
 
 
 # --- The chance of rain as it has been: "90 %" of a model is not ninety cases of a hundred ----------------------
@@ -2303,21 +2369,54 @@ def chance_table(cases, more):
     return out
 
 
+def amount_curve(cases):
+    """[(mm a day, did it rain)] -> (a, b) of the chance 1 / (1 + exp(-(a + b * ln(mm)))): a smooth curve needs fewer days than steps do.
+    None when it never or always rained, or when more rain promised does not mean rain more often."""
+    if len({bool(y) for _, y in cases}) < 2:
+        return None
+    a = b = 0.0
+    points = [(math.log(mm + AMOUNT_TRACE), y) for mm, y in cases]
+    for _ in range(25):  # Newton; the small pull of b to zero keeps it finite when the models were never wrong
+        ga, gb, aa, ab, bb = 0.0, -0.5 * b, 1e-6, 0.0, 0.5
+        for x, y in points:
+            p = logistic(a + b * x)
+            w = p * (1 - p)
+            ga, gb, aa, ab, bb = ga + y - p, gb + (y - p) * x, aa + w, ab + w * x, bb + w * x * x
+        det = aa * bb - ab * ab
+        a, b = a + (bb * ga - ab * gb) / det, b + (aa * gb - ab * ga) / det
+    return (round(a, 3), round(b, 3)) if b > 0 else None
+
+
+def logistic(x):
+    return 1 / (1 + math.exp(-max(-30.0, min(30.0, x))))
+
+
+def chance_by_amount(curve, mm):
+    """%, None without a curve or an amount."""
+    return None if not curve or mm is None else round(100 * logistic(curve[0] + curve[1] * math.log(mm + AMOUNT_TRACE)))
+
+
+def mean_amount(amounts):
+    """mm a day, the mean of the models; None when too few of them speak."""
+    found = [max(0.0, v) for v in amounts if v is not None]
+    return average(found) if len(found) >= AMOUNT_MODELS else None
+
+
 def chance_of(table, chance):
     """The counted chance, %, between the steps along a straight line."""
-    if chance is None or not table:
-        return None
-    if chance <= table[0][0]:
-        return round(table[0][1])
-    for (x0, y0), (x1, y1) in zip(table, table[1:]):
-        if chance <= x1:
-            return round(y0 + (y1 - y0) * (chance - x0) / (x1 - x0))
-    return round(table[-1][1])
+    return None if chance is None or not table else round(along(table, chance))
 
 
 def chance_lessons(hourly, reports, zone):
-    """{hour, half, day: table}: for an hour, for half a day and for a day; None where counting has not been better than the model itself."""
-    said, seen = {}, {}
+    """{hour, half, day: table}: for an hour, for half a day and for a day; None where counting has not been better than the model itself.
+    amount: the curve of the day by the rain of all the models, None where it has not been better still."""
+    said, seen, amounts = {}, {}, {}
+    for i, when in enumerate(hourly.get("time") or []):
+        for m in (*LEARN_FROM, *EXTRA):
+            mm = column(hourly, f"precipitation_previous_day1_{m}", i)
+            if mm is not None:
+                amounts.setdefault(when[:10], {}).setdefault(m, []).append(mm)
+    amounts = {d: mean_amount([sum(v) for v in x.values() if len(v) >= 23]) for d, x in amounts.items()}
     for when, p in zip(hourly.get("time") or [], hourly.get("probability") or []):
         if p is not None:  # stamped with the end of its hour
             at = datetime.strptime(when, "%Y-%m-%dT%H:%M") - timedelta(hours=1)
@@ -2332,25 +2431,49 @@ def chance_lessons(hourly, reports, zone):
             parts.setdefault((key[0], key[1] // length), []).append(key)
         cases = [(part[0], max(said[k] for k in keys), any(seen[k] for k in keys)) for part, keys in parts.items() if len(keys) >= length * FULL_DAY / 24]
         dates = sorted({d for d, *_ in cases})
-        raw, counted, table = [], [], []
+        raw, counted, table, together, curve = [], [], [], [], None
+        rained_on = [(d, amounts[d], y) for d, _, y in cases if name == "day" and amounts.get(d) is not None]
         for i, date in enumerate(dates[CHANCE_FIRST:]):
             if i % 7 == 0:
                 table = chance_table([(p, y) for d, p, y in cases if d < date], more)
+                past = [(mm, y) for d, mm, y in rained_on if d < date]
+                curve = amount_curve(past) if len(past) >= CHANCE_FIRST else None
             for _, p, y in (c for c in cases if c[0] == date):
                 raw.append((p / 100 - y) ** 2)
                 counted.append((chance_of(table, p) / 100 - y) ** 2)
+                if curve and amounts.get(date) is not None:
+                    together.append((chance_by_amount(curve, amounts[date]) / 100 - y) ** 2)
         whole = chance_table([c[1:] for c in cases], more)
         proven = len(dates) >= CHANCE_FIRST + CHECKED_DAYS and sum(counted) < CHANCE_BETTER * sum(raw)
         out[name] = whole if proven and whole[0][1] <= CHANCE_DRY else None
+        if name == "day":
+            out["amount"] = None
+            if len(dates) >= CHANCE_FIRST + CHECKED_DAYS and len(together) == len(raw):
+                shown = sum(counted) if out["day"] else sum(raw)  # what people would see otherwise
+                curve = amount_curve([c[1:] for c in rained_on])
+                if curve and sum(together) < CHANCE_BETTER * shown and chance_by_amount(curve, 0) <= CHANCE_DRY:
+                    out["amount"] = curve
     return out
 
 
-def rain_chances(tables, hourly, daily):
-    """Puts the counted chances beside those of the model: `chance` of the hour, `chance_half` when it is the wettest hour of several, `chance` of the day."""
+def rain_chances(tables, hourly, daily, models=None, offset=0):
+    """Puts the counted chances beside those of the model: `chance` of the hour, `chance_half` when it is the wettest hour of several, `chance` of the day.
+    models: the days of the other models, for the curve of amounts."""
+    models = models or {}
+    rows_ = {date: i for i, date in enumerate(models.get("time") or [])}
     for h in hourly:
         h["chance"], h["chance_half"] = (chance_of(tables.get(k), h["precipitation_probability"]) for k in ("hour", "half"))
     for d in daily[:CHANCE_DAYS]:
+        i = rows_.get(d.get("date"))
+        mm = None if i is None else mean_amount([d.get("precipitation"), *(column(models, f"precipitation_sum_{m}", i) for m in (*COMPARED, *EXTRA))])
+        by_amount = chance_by_amount(tables.get("amount"), mm)
         d["chance"] = chance_of(tables.get("day"), d["precipitation_probability"])
+        if by_amount is not None:  # a day is not drier than its wettest hour, counted from another forecast
+            d["chance"] = max(by_amount, *(h["chance"] or 0 for h in hourly if h.get("time") and local_date_of(h["time"], offset) == d["date"]), 0)
+
+
+def local_date_of(when, offset):
+    return time.strftime("%Y-%m-%d", time.gmtime(when + offset))
 
 
 CHANCE_DAYS = 4  # a promise for a later day comes true less often than the counted ones
@@ -2397,6 +2520,17 @@ def own_forecast(learnt, models, daily, hourly=(), offset=0):
     return {"own": {**{k: learnt[k] for k in ("station", "days", "error", "open_meteo")}, "list": own, "hours": own_hours(learnt.get("hours"), models.get("hourly") or {}, hourly, offset)} if own else None, "rain_check": checks["rain"] or None, "snow_check": checks["snow"] or None}
 
 
+def fresh_basis(learnt, models, past, out, offset):
+    """{fresh: {station, weights, hours}} for Places.document, which knows the thermometers; {} when taking off the mistake of now has not helped here."""
+    ours = bool((out["own"] or {}).get("hours"))
+    weights = (learnt.get("fresh") or {}).get("own" if ours else "model")
+    if not weights:
+        return {}
+    gone = [{"time": h["time"], "temperature": h["temperature"]} for h in json_rows(past, {"temperature_2m": "temperature"}, offset, "time")]
+    rows = gone[-FRESH_HOURS - 1:] + [{"time": h["time"], "temperature": h["temperature"]} for h in out["hourly"][:FRESH_HOURS + 2]]
+    return {"fresh": {"station": learnt["station"], "weights": weights, "hours": own_hours(learnt["hours"], models.get("hourly") or {}, rows, offset) if ours else rows}}
+
+
 def fetch_lessons(place, stations, airport):
     """stations: whose temperature teaches - the next one only when the one before has no full days (an airport closed at night); airport: whose rain, or None."""
     zone, out, read = place["timezone"], {**lessons({}, {}), "chances": {}, "seen": None}, {}
@@ -2413,7 +2547,7 @@ def fetch_lessons(place, stations, airport):
         out.update(rain=found["rain"], snow=found["snow"], chances=chance_lessons(forecasts["hourly"], reports, zone))
     for s in stations:
         found, seen, *_ = learn(s)
-        out.update({k: found[k] for k in ("station", "days", "error", "open_meteo", "models", "hours")}, seen=seen)
+        out.update({k: found[k] for k in ("station", "days", "error", "open_meteo", "models", "hours", "fresh")}, seen=seen)
         if found["days"]:
             break
     return out
@@ -2676,7 +2810,11 @@ class Poller:
                 out.update(own_forecast(parts["lessons"], parts["models"], out["daily"], out["hourly"], offset))
             except Exception as e:
                 log(f"own forecast: {type(e).__name__}: {e}")
-        rain_chances((parts.get("lessons") or {}).get("chances") or {}, out["hourly"], out["daily"])
+            try:
+                out.update(fresh_basis(parts["lessons"], parts["models"], (parts.get("forecast") or {}).get("past_hourly"), out, offset))
+            except Exception as e:
+                log(f"next hours: {type(e).__name__}: {e}")
+        rain_chances((parts.get("lessons") or {}).get("chances") or {}, out["hourly"], out["daily"], (parts.get("models") or {}).get("daily"), offset)
         cur = out["current"]
         if not cur or cur["temperature"] is None:
             return None
@@ -2787,6 +2925,13 @@ class Places:
         doc = json.loads(body)
         doc["places"] = self.listing
         doc["stations"] = self.around(poller.place, own, user)
+        fresh = doc.pop("fresh", None)
+        soon = fresh_hours(fresh, doc["stations"]) if fresh else []
+        if soon and (doc["own"] or {}).get("hours"):
+            by = {h["time"]: h["temperature"] for h in soon}
+            doc["own"]["hours"] = [dict(h, temperature=by.get(h["time"], h["temperature"])) for h in doc["own"]["hours"]]
+        elif soon:  # no forecast of ours by the hour here: only the next hours are corrected
+            doc["near"] = {"station": fresh["station"], "hours": [h for h in soon if h["time"] >= doc["hourly"][0]["time"]]}
         service = "roshydromet" if poller.place.get("roshydromet_area") else "ims" if poller.place.get("ims_areas") else ""
         if service:  # the Cypriot services do not concern it
             own, now = poller.fresh(service, user), self.main.clock()

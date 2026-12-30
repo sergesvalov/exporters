@@ -2,6 +2,7 @@ import base64
 import gzip
 import json
 import os
+import random
 import sys
 import threading
 import time
@@ -859,6 +860,61 @@ class LessonsTest(unittest.TestCase):
         hourly, daily = [{"precipitation_probability": 90}], [{"precipitation_probability": 90} for _ in range(6)]
         wx.rain_chances({"hour": table, "half": None, "day": [[90, 77]]}, hourly, daily)
         self.assertEqual((hourly[0]["chance_half"], [d.get("chance") for d in daily]), (None, [77] * 4 + [None] * 2))
+
+    def test_the_mistake_of_now_lasts_for_a_while(self):
+        rnd, miss, now = random.Random(1), {}, 0.0
+        for h in range(1500):
+            now = 0.8 * now + rnd.gauss(0, 1)
+            miss[h] = now
+        found = wx.fresh_weights(miss)
+        self.assertTrue(0.6 < found[0] < 0.8 and found == sorted(found, reverse=True) and found[5] < 0.35, found)
+        self.assertIsNone(wx.fresh_weights({h: rnd.gauss(0, 1) for h in range(1500)}), "tomorrow's mistake has nothing to do with today's")
+        self.assertEqual((wx.fresh_weights({}), wx.fresh_weights({h: 1.0 for h in range(50)})), (None, None))
+        rare = wx.fresh_weights({h: v for h, v in miss.items() if h % 3 == 0})
+        self.assertTrue(rare is None or rare[0] > rare[2], "a station that reports every three hours")
+
+    def test_next_hours_follow_the_thermometer(self):
+        at = 1798603200
+        fresh = {"station": "LCPH", "weights": [0.7, 0.5, 0.4, 0.3, 0.2, 0.1], "hours": [{"time": at + 3600 * h, "temperature": 11.0} for h in range(-2, 9)]}
+        seen = [{"id": "LCPH", "time": at + 1800, "temperature": 8.0}]
+        got = {round((h["time"] - at) / 3600): h["temperature"] for h in wx.fresh_hours(fresh, seen)}
+        self.assertEqual([got.get(h) for h in (0, 1, 2, 7, 8)], [8.9, 8.9, 9.2, 10.8, None])
+        for odd in ([], [{"id": "LCLK", "time": at, "temperature": 8}], [dict(seen[0], temperature=None)], [dict(seen[0], temperature=-9)], [dict(seen[0], time=at - 9 * 3600)]):
+            self.assertEqual(wx.fresh_hours(fresh, odd), [], odd)
+
+    def test_the_next_hours_in_the_document(self):
+        at = NOW // 3600 * 3600
+        hours = [{"time": at + 3600 * h, "temperature": 11.0} for h in range(9)]
+        for own, key in (({"hours": hours}, "own"), (None, "near"), ({"hours": []}, "near")):
+            body = json.dumps({"own": own, "hourly": hours, "official": None, "fresh": {"station": "LCPH", "weights": [0.5] * 6, "hours": hours}})
+            poller = unittest.mock.Mock(place=dict(wx.HOME, id="paphos"), idle=0, **{"api.return_value": body, "fresh.return_value": None})
+            places = wx.Places(poller, [{"id": "paphos", "name": "x", "latitude": wx.HOME["latitude"], "longitude": wx.HOME["longitude"]}], stations=[])
+            places.around = lambda *a: [{"id": "LCPH", "time": at, "temperature": 9.0}]
+            doc = json.loads(places.document("paphos"))
+            self.assertNotIn("fresh", doc)
+            self.assertEqual([h["temperature"] for h in doc[key]["hours"][:2]], [10.0, 10.0], key)
+            self.assertEqual("near" in doc, key == "near")
+
+    def test_the_rain_of_all_models_together(self):
+        """The first model promises 60 % every day; that it rains is seen only from the amounts of all of them."""
+        days = [datetime(2026, 9, 1) + timedelta(days=d) for d in range(100)]
+        wet = lambda t: t.toordinal() * 7 % 10 < 3  # noqa: E731
+        times = [d + timedelta(hours=h) for d in days for h in range(24)]
+        hourly = {"time": [t.strftime("%Y-%m-%dT%H:%M") for t in times], "probability": [60] * len(times),
+                  **{f"precipitation_previous_day1_{m}": [0.2 if wet(t) else 0 for t in times] for m in wx.LEARN_FROM}}
+        reports = {t.strftime("%Y-%m-%d %H:%M"): [10, "-RA" if wet(t) and t.hour == 5 else ""] for t in times}
+        curve = wx.chance_lessons(hourly, reports, "UTC")["amount"]
+        self.assertTrue(wx.chance_by_amount(curve, 0) < 10 and wx.chance_by_amount(curve, 5) > 90, curve)
+        daily = [{"date": "2026-12-01", "precipitation_probability": 60, "precipitation": 5}, {"date": "2026-12-02", "precipitation_probability": 60, "precipitation": 0}]
+        models = {"time": ["2026-12-01", "2026-12-02"], **{f"precipitation_sum_{m}": [5, 0] for m in wx.COMPARED}}
+        hour = [{"time": datetime(2026, 12, 2, 5, tzinfo=timezone.utc).timestamp(), "precipitation_probability": 40}]
+        wx.rain_chances({"hour": [[0, 0], [100, 100]], "amount": curve}, hour, daily, models)
+        self.assertTrue(daily[0]["chance"] > 90 and daily[1]["chance"] == 40, "a day is not drier than its hour")
+        wx.rain_chances({"day": [[60, 33]], "amount": curve}, hour, daily, {})
+        self.assertEqual(daily[0]["chance"], 33, "too few models: the counted chance of one")
+        self.assertIsNone(wx.amount_curve([(1, True)] * 40), "never dry")
+        self.assertIsNone(wx.amount_curve([(1, False), (0, True)] * 20), "more rain promised, less rain came")
+        self.assertIsNone(wx.chance_lessons({k: v for k, v in hourly.items() if "icon" not in k}, reports, "UTC")["amount"], "three models are too few")
 
     def test_thermometer_and_rain_of_two_stations(self):
         town, airport = {"id": "27612"}, {"id": "UUWW"}
