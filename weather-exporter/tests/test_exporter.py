@@ -1433,6 +1433,75 @@ class RadarTest(unittest.TestCase):
 
 
 
+class GaugesOfCyprus(unittest.TestCase):
+    PAGE, AT = sample("sample_gauges.xml"), local(2026, 12, 30, 9, 40)
+
+    def test_readings(self):
+        found = {r["station"]: r for r in wx.read_gauges(self.PAGE, self.AT + 300)}
+        self.assertEqual(found["PAPHOS"], {"station": "PAPHOS", "time": self.AT, "temperature": 17, "humidity": 49, "rain": 0, "wind_speed": 1.7,
+                                           "wind_direction": 308, "pressure": None, "snow_depth": None})
+        self.assertEqual((found["LCPH"]["pressure"], found["LCPH"]["wind_direction"]), (1019.4, 286), "names with a runway")
+        self.assertEqual((found["TROODOS"]["snow_depth"], found["TROODOS"]["pressure"]), (1, None), "pressure of the station level is not comparable")
+
+    def test_odd_values_and_files(self):
+        self.assertIsNone(next(r for r in wx.read_gauges(self.PAGE.replace(">17.0<", ">170<"), self.AT) if r["station"] == "PAPHOS")["temperature"])
+        for page, now in ((self.PAGE, self.AT - 7200), ("<meteorology/>", self.AT)):
+            with self.assertRaises(ValueError):
+                wx.read_gauges(page, now)
+
+    def test_summer_time(self):
+        self.assertEqual(wx.read_gauges(self.PAGE.replace("2026-12-30", "2026-07-30"), self.AT)[0]["time"], local(2026, 7, 30, 8, 40))
+
+    def test_asked_seldom_and_gently(self):
+        now, asked, answers = [self.AT + 300], [], []
+
+        def fetch(known):
+            asked.append(known)
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        def refused(code):
+            return urllib.error.HTTPError("http://x", code, "no", None, None)
+        g = wx.Gauges(lambda: now[0], fetch)
+        answers += [(self.PAGE, {"If-None-Match": "1"}), (None, {"If-None-Match": "1"}), OSError("down"), OSError("down"), refused(403), (None, {})]
+        with redirect_stdout(StringIO()):
+            self.assertEqual([g.step() for _ in range(5)], [600, 600, 1200, 2400, 6 * 3600])
+        self.assertEqual(asked[1:3], [{"If-None-Match": "1"}] * 2)
+        self.assertIsNotNone(g.failing_since)
+        self.assertEqual(len(g.document()["readings"]), 3, "not changed or not answered: what we have stays")
+        now[0] += 4 * 3600
+        self.assertEqual((g.step(), g.failing_since, g.document()["readings"]), (600, None, []))
+
+    def test_the_file_is_not_sent_twice(self):
+        class Answer(BytesIO):
+            headers = {"ETag": '"a"', "Last-Modified": "Wed, 30 Dec 2026 07:45:05 GMT"}
+        with unittest.mock.patch.object(wx.urllib.request, "urlopen", return_value=Answer(b"x")) as opened:
+            text, known = wx.Gauges.ask({})
+            self.assertEqual((text, known), ("x", {"If-None-Match": '"a"', "If-Modified-Since": "Wed, 30 Dec 2026 07:45:05 GMT"}))
+            opened.side_effect = urllib.error.HTTPError("http://x", 304, "not modified", None, None)
+            self.assertEqual(wx.Gauges.ask(known), (None, known))
+            self.assertEqual(opened.call_args[0][0].get_header("If-none-match"), '"a"')
+
+    def test_the_town_now(self):
+        now = [self.AT + 300]
+        g = wx.Gauges(lambda: now[0], lambda known: (self.PAGE, {}))
+        g.step()
+        self.assertEqual(g.now_at("PAPHOS", 15.6)["temperature"], 17)
+        self.assertIsNone(g.now_at("PAPHOS", 30), "too far from the forecast: broken")
+        self.assertIsNone(g.now_at("ATLANTIS", 15))
+        body = json.dumps({"current": {"temperature": 15.6}, "own": None, "official": None, "hourly": []})
+        poller = unittest.mock.Mock(place=dict(wx.HOME, id="paphos"), idle=0, sources=[], **{"api.return_value": body, "fresh.return_value": None, "clock.side_effect": lambda: now[0]})
+        poller.lock = threading.Lock()
+        for gauges, town in ((g, 17), (None, None)):
+            places = wx.Places(poller, [{"id": "paphos", "name": "x", "latitude": wx.HOME["latitude"], "longitude": wx.HOME["longitude"], "gauge": "PAPHOS"}], stations=[], gauges=gauges)
+            self.assertEqual((json.loads(places.document("paphos"))["town"] or {}).get("temperature"), town)
+            self.assertEqual('source="gauges"' in places.silence(), gauges is not None)
+        now[0] += 3600
+        self.assertIsNone(g.now_at("PAPHOS", 15.6), "an old one is not now")
+
+
 class HugeAnswers(unittest.TestCase):
     """A small answer may unpack into gigabytes: it is refused before it fills the memory."""
 

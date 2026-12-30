@@ -53,7 +53,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
-__version__ = "1.25.1"
+__version__ = "1.26.0"
 
 
 def load_config(path):
@@ -134,6 +134,7 @@ DATA_DIR = optional(setting("DATA_DIR", "data_dir", ""))  # where the archive is
 ARCHIVE_PLACES = as_list(setting("ARCHIVE_PLACES", "archive_places", []))  # ids of the places whose past years are fetched into DATA_DIR
 ARCHIVE_YEARS = int(setting("ARCHIVE_YEARS", "archive_years", 2))
 RADAR = as_bool(setting("RADAR", "radar", "false"))  # follow the rain over Cyprus by its two radars; needs DATA_DIR
+GAUGES = as_bool(setting("GAUGES", "gauges", "false"))  # collect the automatic stations of the Department of Meteorology of Cyprus
 API_CACHE_SECONDS = 30  # /api/weather is rebuilt at most this often, however many clients ask
 HISTORY_CACHE_SECONDS = 600  # /api/history asks the source at most this often per place
 HISTORY_DAYS = 7  # full days before today in /api/history
@@ -178,6 +179,7 @@ SILAM_GLOBAL_URL = "https://thredds.silam.fmi.fi/thredds/ncss/grid/silam_glob_v6
 ROSHYDROMET_URL = "https://meteoinfo.ru/hmc-output/cap/cap-feed/ru/atom.xml"  # in the WMO register of alerting authorities
 IMS_URL = "https://ims.gov.il/sites/default/files/ims_data/xml_files/"  # Israel Meteorological Service, open XML files
 TRANSLATE_URL = "https://api.mymemory.translated.net/get"  # keyless, 5000 characters a day
+GAUGES_URL = "https://www.dom.org.cy/AWS/OpenData/CyDoM.xml"  # Department of Meteorology of Cyprus, open file of its automatic stations
 KKTC_URL = "http://kktcmeteor.org/"  # no HTTPS there
 METEOALARM_URL = "https://feeds.meteoalarm.org/feeds/meteoalarm-legacy-atom-{}"
 FEED_ACCEPT = "application/atom+xml, application/xml;q=0.9, */*;q=0.8"
@@ -788,14 +790,14 @@ def place_info(p):
             "kktc_station": str(p.get("kktc_station") or ""), "kktc_forecast": str(p.get("kktc_forecast") or ""),
             "air_station": optional(p.get("air_station") or ""), "sea": as_bool(p.get("sea") or "false"),
             "timezone": str(p.get("timezone") or TIMEZONE), "roshydromet_area": str(p.get("roshydromet_area") or ""),
-            "georgia_station": str(p.get("georgia_station") or ""), "armenia_city": str(p.get("armenia_city") or ""), "learn": str(p.get("learn") or ""), "ims_city": str(p.get("ims_city") or ""),
+            "georgia_station": str(p.get("georgia_station") or ""), "armenia_city": str(p.get("armenia_city") or ""), "learn": str(p.get("learn") or ""), "gauge": str(p.get("gauge") or ""), "ims_city": str(p.get("ims_city") or ""),
             "ims_areas": [str(a).lower() for a in p.get("ims_areas") or []], "warnings": as_bool(p.get("warnings", "true"))}
 
 
 HOME = {"id": "", "name": LOCATION_NAME, "region": "", "latitude": LATITUDE, "longitude": LONGITUDE,
         "metar": METAR_STATION, "wmo_city": WMO_CITY_ID, "kktc_station": "", "kktc_forecast": "",
         "air_station": AIR_STATION, "sea": SEA, "timezone": TIMEZONE, "roshydromet_area": "",
-        "georgia_station": "", "armenia_city": "", "ims_city": "", "ims_areas": [], "warnings": True}
+        "georgia_station": "", "armenia_city": "", "gauge": "", "ims_city": "", "ims_areas": [], "warnings": True}
 
 
 # --- Northern Cyprus: the KKTC Meteoroloji Dairesi publishes its data as HTML tables -----------
@@ -2847,6 +2849,100 @@ class Poller:
         return status.render() + merged.render(), self.healthy()
 
 
+# --- Automatic stations of the Department of Meteorology of Cyprus -----------------------------
+GAUGE_SECONDS = 600  # the file is renewed every ten minutes
+GAUGE_LONGEST = 6 * 3600  # after failures it is asked less and less often, a refusal at once this seldom
+GAUGE_KEEP = 3 * 3600  # seconds of readings held for the reader who stores them
+GAUGE_FRESH = 2700  # an older reading says nothing about now
+GAUGE_ODD = 10  # degrees from the model: a broken thermometer
+GAUGE_NAMES = {"Air Temperature (1.2m)": "temperature", "Relative Humidity (1.2m)": "humidity", "Accumulated Rainfall (10 min.)": "rain",
+               "Wind Speed (10m)": "wind_speed", "Wind Direction (10m)": "wind_direction", "Atmospheric Pressure (QNH)": "pressure",
+               "Atmospheric Pressure (Mean Sea Level)": "pressure", "Snow Depth": "snow_depth"}
+GAUGE_LIMITS = {"temperature": (-25, 55), "humidity": (0, 100), "rain": (0, 100), "wind_speed": (0, 80), "wind_direction": (0, 360), "pressure": (900, 1080), "snow_depth": (0, 600)}
+
+
+def read_gauges(text, now):
+    """[{station, time, temperature, humidity, rain, wind_speed, wind_direction, pressure, snow_depth}]: rain - mm in ten minutes, wind - m/s, snow - cm."""
+    out = []
+    for part in ET.fromstring(text).iter("observations"):
+        at = re.match(r"(\d{4})-(\d\d)-(\d\d) (\d\d:\d\d)", part.findtext("date_time") or "")
+        station = (part.findtext("station_code") or "").strip()
+        if not at or not re.fullmatch(r"[A-Z0-9_]{2,30}", station):
+            continue
+        row = {"station": station, "time": int(cyprus_time(f"{at[3]}/{at[2]}/{at[1]} {at[4]}")), **dict.fromkeys(GAUGE_LIMITS)}
+        for x in part.iter("observation"):
+            name = GAUGE_NAMES.get((x.findtext("observation_name") or "").split(" at ")[0].strip())
+            value = number(x.findtext("observation_value"))
+            if not name or value is None:
+                continue
+            if name == "wind_speed" and "knot" in (x.findtext("observation_unit") or "").lower():
+                value = round(value * KNOT, 1)
+            low, high = GAUGE_LIMITS[name]
+            row[name] = value if low <= value <= high else None
+        if row["time"] <= now + 600 and any(row[k] is not None for k in GAUGE_LIMITS):
+            out.append(row)
+    if not out:
+        raise ValueError("no readings in the file of the stations")
+    return out
+
+
+class Gauges:
+    """All stations are one small file. It is asked once in ten minutes, and sent again only when it has changed."""
+
+    def __init__(self, clock=time.time, fetch=None):
+        self.clock, self.fetch, self.lock = clock, fetch or self.ask, threading.Lock()
+        self.readings, self.known = {}, {}  # (station, time) -> reading; the headers of the file we have
+        self.failures, self.failing_since = 0, None
+
+    @staticmethod
+    def ask(known):
+        """(text, headers of the next request); text is None when the file has not changed."""
+        HOSTS.ask(urllib.parse.urlsplit(GAUGES_URL).netloc, GAUGES_URL)
+        req = urllib.request.Request(GAUGES_URL, headers={"User-Agent": f"weather-exporter/{__version__} (+https://github.com/sergesvalov/exporters)",
+                                                          "Accept": "application/xml, text/xml", **known})
+        try:
+            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
+                pairs = (("If-None-Match", "ETag"), ("If-Modified-Since", "Last-Modified"))
+                return short_enough(resp.read(MAX_BODY + 1)).decode("utf-8"), {k: resp.headers[v] for k, v in pairs if resp.headers.get(v)}
+        except urllib.error.HTTPError as e:
+            if e.code == 304:
+                return None, known
+            raise
+
+    def step(self):
+        """One request; returns how long to wait before the next one."""
+        now = self.clock()
+        try:
+            text, known = self.fetch(self.known)
+            found = [] if text is None else read_gauges(text, now)
+            with self.lock:
+                self.readings.update({(r["station"], r["time"]): r for r in found})
+                self.readings = {k: r for k, r in self.readings.items() if now - r["time"] <= GAUGE_KEEP}
+            self.known, self.failures, self.failing_since = known, 0, None
+            return GAUGE_SECONDS
+        except Exception as e:  # noqa: BLE001 - network, HTTP or format errors
+            self.failures += 1
+            self.failing_since = self.failing_since or now
+            log(f"gauges failed: {type(e).__name__}: {e}")
+            return GAUGE_LONGEST if getattr(e, "code", None) in (401, 403, 429) else min(GAUGE_LONGEST, GAUGE_SECONDS * 2 ** min(self.failures, 10))
+
+    def run(self):
+        while True:
+            time.sleep(self.step())
+
+    def document(self):
+        with self.lock:
+            return {"readings": sorted(self.readings.values(), key=lambda r: (r["time"], r["station"]))}
+
+    def now_at(self, station, model):
+        """The fresh reading of the station of a town, or None. model - the temperature the forecast gives for now."""
+        with self.lock:
+            last = max((r for r in self.readings.values() if r["station"] == station), key=lambda r: r["time"], default=None)
+        if not last or last["temperature"] is None or not -600 <= self.clock() - last["time"] <= GAUGE_FRESH or abs(last["temperature"] - model) > GAUGE_ODD:
+            return None
+        return {"service": "cydom", **last}
+
+
 def country_of(place_id):
     """The prefix of two letters: ru-moscow -> ru; without one it is Cyprus."""
     head, dash, _ = place_id.partition("-")
@@ -2856,8 +2952,8 @@ def country_of(place_id):
 class Places:
     """The JSON documents of all places. The main one is polled on schedule, the others on demand."""
 
-    def __init__(self, main, configured=None, make=None, make_north=None, fetch_past=fetch_history, stations=None):
-        self.main, self.pollers = main, {}
+    def __init__(self, main, configured=None, make=None, make_north=None, fetch_past=fetch_history, stations=None, gauges=None):
+        self.main, self.pollers, self.gauges = main, {}, gauges
         self.fetch_past, self.past = fetch_past, {}
         make = make or self.make
         make_north = make_north or (lambda clock: Poller(
@@ -2866,7 +2962,7 @@ class Places:
             place = place_info(raw)
             if (place["latitude"], place["longitude"]) == (main.place["latitude"], main.place["longitude"]):
                 main.place = dict(main.place, id=place["id"], name=place["name"], region=place["region"],
-                                  air_station=place["air_station"] or main.place["air_station"])
+                                  air_station=place["air_station"] or main.place["air_station"], gauge=place["gauge"])
                 self.pollers[place["id"]] = main
             else:
                 self.pollers[place["id"]] = make(place)
@@ -2898,6 +2994,9 @@ class Places:
                     if s.asked_at is not None and poller.active(s):
                         m.add("weather_place_source_silent_seconds", 0 if s.failing_since is None else max(0, round(now - s.failing_since)), {"country": country or "cy", "place": place, "source": s.name},
                               "Seconds since the source began to fail for the place; 0 while it answers.")
+        if self.gauges:
+            since = self.gauges.failing_since
+            m.add("weather_place_source_silent_seconds", 0 if since is None else max(0, round(now - since)), {"country": "cy", "place": "", "source": "gauges"})
         return m.render()
 
     def known(self, place_id):
@@ -2926,6 +3025,7 @@ class Places:
         doc = json.loads(body)
         doc["places"] = self.listing
         doc["stations"] = self.around(poller.place, own, user)
+        doc["town"] = self.gauges.now_at(poller.place["gauge"], doc["current"]["temperature"]) if self.gauges and poller.place.get("gauge") else None
         fresh = doc.pop("fresh", None)
         soon = fresh_hours(fresh, doc["stations"]) if fresh else []
         if soon and (doc["own"] or {}).get("hours"):
@@ -3024,6 +3124,9 @@ def make_handler(poller, places=None, radar=None):
                 body = None if radar is None else radar.place(place_id) if place_id else radar.document()
                 self._send(404 if body is None else 200, json.dumps(body or {"error": "no radar here"}, separators=(",", ":")),
                            "application/json; charset=utf-8")
+            elif self.path.split("?")[0] == "/api/gauges":
+                body = places.gauges.document() if places.gauges else {"error": "the stations are not collected"}
+                self._send(200 if places.gauges else 404, json.dumps(body, separators=(",", ":")), "application/json; charset=utf-8")
             elif self.path.startswith("/health"):
                 ok = poller.healthy()
                 self._send(200 if ok else 503, "ok\n" if ok else "forecast not read recently\n", "text/plain")
@@ -3069,7 +3172,10 @@ def main():
         + ", ".join(f"{s.name} every {s.interval}s" for s in poller.sources)
         + f", listening on {LISTEN_ADDRESS}:{PORT}")
     threading.Thread(target=poller.run, daemon=True).start()
-    places = Places(poller)
+    gauges = Gauges() if GAUGES else None
+    if gauges:
+        threading.Thread(target=gauges.run, daemon=True).start()
+    places = Places(poller, gauges=gauges)
     if DATA_DIR and ARCHIVE_PLACES:
         threading.Thread(target=Years([p.place for k, p in places.pollers.items() if k in ARCHIVE_PLACES]).run, daemon=True).start()
     radar = None

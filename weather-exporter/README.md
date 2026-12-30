@@ -70,6 +70,7 @@ All settings are environment variables. They can also come from a JSON file name
 | `DATA_DIR` | empty | A folder for the [archive](#archive). Empty = nothing is written, the past days are asked again after every restart. |
 | `ARCHIVE_PLACES`, `ARCHIVE_YEARS` | empty, `2` | Ids of the places whose past years go to the archive, and how many full years. |
 | `RADAR` | `false` | Follow the rain over Cyprus by its two [radars](#rain-radar). Needs `DATA_DIR`. |
+| `GAUGES` | `false` | Collect the [automatic stations](#automatic-stations-of-cyprus) of the Department of Meteorology of Cyprus. |
 | `IDLE_SECONDS` | `0` | Poll interval of the places nobody uses, see [Load on the sources](#load-on-the-sources); `0` = every place is polled at the normal pace. |
 | `SEA` | `false` | The place is on the coast: adds `sea` to `/api/weather` (Open-Meteo Marine). In `PLACES` it is `sea: true`. |
 | `STATIONS` | empty | Weather stations for `/api/weather`, see [JSON for apps](#json-for-apps). |
@@ -92,6 +93,7 @@ What the services ask for (read on 2026-12-26):
 | [Iowa Environmental Mesonet](https://mesonet.agron.iastate.edu/request/download.phtml) (METAR archive) | Quick requests one after another get `429`. | Once a day for an airport, one at a time with a pause; 120 days the first time, then a week. |
 | [ogimet.com](https://www.ogimet.com/getsynop_help.phtml.en) | "Please, don't abuse"; its `robots.txt` closes the site to crawlers, the documented `getsynop` is offered for programs. | One request for a block of station numbers, once an hour, only for the countries in use. |
 | [Cyprus air quality](https://www.airquality.dli.mlsi.gov.cy/robots.txt) | `Crawl-delay: 10`. | One page for all stations, every 30 minutes. |
+| [Department of Meteorology of Cyprus](https://www.dom.org.cy/AWS/OpenData/CyDoM.xml) (automatic stations) | An open file, renewed every ten minutes; no limit is stated. | One request in ten minutes, answered `304` when nothing changed. After a failure 20, 40 minutes and so on up to 6 hours; after a refusal 6 hours at once. |
 | [FMI](https://en.ilmatieteenlaitos.fi/open-data-manual-fmi-wfs-services) (SILAM) | 20 000 downloads a day for its open data service; the THREDDS server states no limit. | Every 6 hours. |
 | [MyMemory](https://mymemory.translated.net/doc/usagelimits.php) | 5 000 characters a day. | Every text is translated once. |
 | MeteoAlarm, WMO, IMS, meteoinfo.ru, kktcmeteor.org | No limit found on the pages read; our own ceiling is 60 requests a minute and 1 000 a day. | One feed or page for all places of a source, every 15 to 60 minutes. |
@@ -112,6 +114,14 @@ With `IDLE_SECONDS=86400` only the places with users are polled at the normal pa
 
 The main place follows the same rule. While nobody uses it, `weather_place_active` is 0 and its values are absent from
 `/metrics` between the polls; multiply an "old forecast" alert by it.
+
+## Automatic stations of Cyprus
+
+With `GAUGES=true` the [open file](https://www.dom.org.cy/AWS/OpenData/CyDoM.xml) of the Department of Meteorology is read: about 54 stations, a reading every ten minutes. The file has no past,
+so it is collected all the time, whether somebody looks or not. Copyright: the Department of Meteorology of Cyprus; name it where the numbers are shown.
+
+- `/api/gauges`: `readings` of the last three hours, `station`, `time`, `temperature`, `humidity`, `rain` (mm in ten minutes), `wind_speed` (m/s, 10 m), `wind_direction`, `pressure` (sea level), `snow_depth` (cm). The reader stores them.
+- `gauge` of a place in `PLACES` names its station: `/api/weather` then has `town`, its last reading, or `null` when it is older than 45 minutes or 10 degrees away from the forecast.
 
 ## Archive
 
