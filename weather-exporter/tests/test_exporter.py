@@ -244,6 +244,9 @@ class ApiTest(unittest.TestCase):
         inland = dict(hourly, wave_height=[None, None])
         self.assertIsNone(wx.json_marine({"utc_offset_seconds": 7200, "hourly": inland})["sea"])
         self.assertIn("marine", wx.sources(dict(wx.HOME, sea=True)))
+        behind = wx.place_info({"id": "x", "latitude": 35.2847, "longitude": 33.8903, "sea": True, "sea_point": [35.25, 34.08]})
+        self.assertIn("latitude=35.25&longitude=34.08&", wx.marine_url(behind))
+        self.assertIn("latitude=1.0&longitude=2.0&", wx.marine_url(wx.place_info({"id": "x", "latitude": 1, "longitude": 2, "sea": True})))
         self.assertTrue(wx.place_info({"id": "x", "latitude": 1, "longitude": 2, "sea": True})["sea"])
 
     def test_air_by_the_hour(self):

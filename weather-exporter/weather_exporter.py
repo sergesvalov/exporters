@@ -54,7 +54,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
-__version__ = "1.27.0"
+__version__ = "1.28.0"
 
 
 def load_config(path):
@@ -796,7 +796,7 @@ def place_info(p):
             "kktc_station": str(p.get("kktc_station") or ""), "kktc_forecast": str(p.get("kktc_forecast") or ""),
             "air_station": optional(p.get("air_station") or ""), "sea": as_bool(p.get("sea") or "false"),
             "timezone": str(p.get("timezone") or TIMEZONE), "roshydromet_area": str(p.get("roshydromet_area") or ""),
-            "georgia_station": str(p.get("georgia_station") or ""), "armenia_city": str(p.get("armenia_city") or ""), "learn": str(p.get("learn") or ""), "gauge": str(p.get("gauge") or ""), "ims_city": str(p.get("ims_city") or ""),
+            "georgia_station": str(p.get("georgia_station") or ""), "armenia_city": str(p.get("armenia_city") or ""), "learn": str(p.get("learn") or ""), "gauge": str(p.get("gauge") or ""), "sea_point": [float(v) for v in p.get("sea_point") or []], "ims_city": str(p.get("ims_city") or ""),
             "ims_areas": [str(a).lower() for a in p.get("ims_areas") or []], "warnings": as_bool(p.get("warnings", "true"))}
 
 
@@ -2596,8 +2596,9 @@ def fetch_lessons(place, stations, airport):
 
 
 def marine_url(place=HOME):
+    latitude, longitude = place.get("sea_point") or (place["latitude"], place["longitude"])  # the nearest sea may be behind a cape or on the other coast
     return MARINE_URL + "?" + urllib.parse.urlencode({
-        "latitude": place["latitude"], "longitude": place["longitude"], "timezone": place["timezone"],
+        "latitude": latitude, "longitude": longitude, "timezone": place["timezone"],
         "cell_selection": "sea", "forecast_hours": 36, "hourly": "wave_height,sea_surface_temperature"})
 
 

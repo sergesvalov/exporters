@@ -72,7 +72,7 @@ All settings are environment variables. They can also come from a JSON file name
 | `RADAR` | `false` | Follow the rain over Cyprus by its two [radars](#rain-radar). Needs `DATA_DIR`. |
 | `GAUGES` | `false` | Collect the [automatic stations](#automatic-stations-of-cyprus) of the Department of Meteorology of Cyprus. |
 | `IDLE_SECONDS` | `0` | Poll interval of the places nobody uses, see [Load on the sources](#load-on-the-sources); `0` = every place is polled at the normal pace. |
-| `SEA` | `false` | The place is on the coast: adds `sea` to `/api/weather` (Open-Meteo Marine). In `PLACES` it is `sea: true`. |
+| `SEA` | `false` | The place is on the coast: adds `sea` to `/api/weather` (Open-Meteo Marine). In `PLACES` it is `sea: true`; `sea_point: [latitude, longitude]` names the point in the sea when the nearest cell is behind a cape or on another coast. |
 | `STATIONS` | empty | Weather stations for `/api/weather`, see [JSON for apps](#json-for-apps). |
 | `PLACES` | empty | Other places for `/api/weather`, see [JSON for apps](#json-for-apps). |
 | `REQUEST_TIMEOUT` | `20` | Request timeout, seconds. |
