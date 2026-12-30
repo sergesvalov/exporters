@@ -376,7 +376,7 @@ class PlacesTest(unittest.TestCase):
 
     def test_sources_of_a_place(self):
         place = wx.place_info(self.CONFIGURED[1])
-        self.assertEqual(set(wx.sources(place, warnings=False)), {"forecast", "models", "air_quality", "air_global", "air_silam", "metar"})
+        self.assertEqual(set(wx.sources(place, warnings=False)), {"forecast", "models", "ensemble", "air_quality", "air_global", "air_silam", "metar"})
         self.assertIn("latitude=35.3364", wx.forecast_url(place))
         self.assertEqual(place["metar"], "LCEN")
 
@@ -597,7 +597,7 @@ class RussiaTest(unittest.TestCase):
     def test_place_outside_the_european_grids(self):
         raw = {"id": "ru-tomsk", "latitude": 56.484, "longitude": 84.948, "timezone": "Asia/Tomsk"}
         place = wx.place_info(raw)
-        self.assertEqual(set(wx.sources(place, warnings=False)), {"forecast", "models", "air_quality", "air_silam"})
+        self.assertEqual(set(wx.sources(place, warnings=False)), {"forecast", "models", "ensemble", "air_quality", "air_silam"})
         url = wx.silam_url(place, NOW)
         self.assertTrue(url.startswith(wx.SILAM_GLOBAL_URL) and "var=vmr_O3_gas" in url and "vertCoord" not in url, url)
         row = wx.read_silam('time,cnc_PM2_5[unit="kg/m3"],cnc_PM10[unit="kg/m3"],vmr_dust[unit="kg/mole"],vmr_NO2_gas[unit="mole/mole"],vmr_O3_gas[unit="mole/mole"]\n'
@@ -777,11 +777,25 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(wx.cost("open-meteo.com", wx.models_url()), 2.5)
         self.assertEqual(wx.cost("open-meteo.com", wx.FORECAST_URL + "?daily=a,b,c,d,e&models=x,y,z"), 1.5)
 
+    def test_ensemble(self):
+        times = [time.strftime("%Y-%m-%dT%H:%M", time.gmtime(NOW // 86400 * 86400 + 3600 * n)) for n in range(72)]
+        midnight = NOW // 86400 * 86400
+        # rain between 6 and 7 of the second day: stamped 7:00
+        member = lambda mm: [mm if n == 31 else 0.0 for n in range(72)]  # noqa: E731
+        hourly = {"time": times, **{f"precipitation_member{n:02}_ecmwf_ifs025_ensemble": member(2.0 if n < 10 else 0.5 if n < 20 else 0) for n in range(40)},
+                  **{f"precipitation_member{n:02}_icon_seamless_eps": member(2.0) for n in range(5)}}
+        found = wx.json_part("ensemble", {"hourly": hourly, "utc_offset_seconds": 0}, NOW)["ensemble"]
+        self.assertIn({"time": midnight + 86400, "hours": 24, "ecmwf": 50, "ecmwf_1mm": 25}, found, "too few members of the other one")
+        self.assertEqual([(r["time"] - midnight) // 3600 for r in found if r["hours"] == 6 and r["ecmwf"]], [30], "the hour belongs to the quarter it began in")
+        self.assertTrue(all(r["time"] >= NOW for r in found))
+        self.assertEqual(wx.cost("open-meteo.com", wx.ensemble_url()), wx.ENSEMBLE_COST)
+        self.assertEqual(wx.read_ensemble({}, NOW), [])
+
     def test_source_urls(self):
         self.assertIn("wind_speed_unit=ms", wx.forecast_url())
         self.assertIn("relative_humidity_2m", wx.forecast_url().split("hourly=")[1].split("&")[0])
         self.assertIn("latitude=34.7754", wx.forecast_url())
-        self.assertEqual(set(wx.sources()), {"forecast", "models", "air_quality", "air_global", "air_silam", "metar", "official", "warnings"})
+        self.assertEqual(set(wx.sources()), {"forecast", "models", "ensemble", "air_quality", "air_global", "air_silam", "metar", "official", "warnings"})
         self.assertEqual([wx.optional(v) for v in ("off", "None", "-", "LCPH", "")], ["", "", "", "LCPH", ""])
 
 
@@ -1354,6 +1368,29 @@ class RadarTest(unittest.TestCase):
             self.assertIsNone(radar.wind_aloft(NOW))
         self.assertEqual(asked, [NOW, NOW + 400], "a failure is repeated soon, but not at every picture")
 
+    def test_end_of_the_rain(self):
+        place, east = (60.5, 60.5), (40.0, 0.0)  # km/h: 20 km, ten cells, in half an hour
+        rain = self.grid(57, 54)
+        end = wx.rain_end(rain, east, place)
+        self.assertTrue(6 <= end <= 30, end)
+        self.assertIsNone(wx.rain_end(rain, None, place), "nobody knows where it goes")
+        self.assertIsNone(wx.rain_end(rain, (1.0, 0.0), place), "it stands still")
+        self.assertIsNone(wx.rain_end(rain, east, (60.5, 90.5)), "it does not rain there")
+        self.assertIsNone(wx.rain_end(bytes(max(a, b) for a, b in zip(rain, self.grid(57, 40))), east, place), "the next shower follows: only a pause")
+        self.assertIsNone(wx.rain_end(self.grid(57, 108), east, (60.5, 111.5)), "too far from the radar")
+
+    def test_promised_ends_are_checked(self):
+        def rows(after):
+            return [(NOW, None, {"a": (35, 0, 1, 12)}), *((NOW + 60 * n, None, {"a": (0, after, 5, None)}) for n in (10, 30, 40, 55))]
+        self.assertEqual(wx.ends_score(rows(None)), {"said": 1, "right": 1})
+        self.assertEqual(wx.ends_score(rows(0)), {"said": 1, "right": 0})
+        self.assertEqual(wx.ends_score([(NOW, None, {"a": (35, 0, 1)})]), {"said": 0, "right": 0}, "rows of the older version")
+        radar = wx.Radar([self.LCPH], lambda: NOW, ask_wind=lambda: NO_WIND)
+        radar.state["PFO"] = {"time": NOW, "points": {"LCPH": {"dbz": 35, "minutes": 0, "nearest_km": 1, "ends_in": 12}}}
+        self.assertEqual(radar.place("LCPH")["ends_in"], 12)
+        radar.ends = {"said": 20, "right": 11}
+        self.assertIsNone(radar.place("LCPH")["ends_in"], "it was wrong too often")
+
     def test_file_that_is_not_there_yet(self):
         now, asked = [NOW], []
         name = f"LONGRANGE_PFO_{time.strftime('%Y%m%d%H%M%S', time.gmtime(NOW - 200))}_00.h5"
@@ -1374,7 +1411,7 @@ class RadarTest(unittest.TestCase):
         self.assertIsNone(radar.place("LCPH"), "no picture yet")
         with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.object(wx, "DATA_DIR", folder):
             radar.add("PFO", NOW, self.grid(58, 26))
-        self.assertEqual(sorted(radar.place("LCPH")), ["dbz", "minutes", "nearest_km", "time"])
+        self.assertEqual(sorted(radar.place("LCPH")), ["dbz", "ends_in", "minutes", "nearest_km", "time"])
         self.assertIsNone(radar.place("moscow"))
 
     def test_the_other_radar_steps_in(self):

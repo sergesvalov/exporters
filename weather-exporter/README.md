@@ -152,11 +152,15 @@ With `RADAR=true` the exporter reads the two radars of the [Department of Meteor
 - A place gets the nearest radar; when it has been silent for 40 minutes, the other one, if that covers the place.
 - Every picture is read while it rains within 120 km, otherwise one in 15 minutes.
 
+`ends_in`: minutes until the rain over the place is gone for half an hour at least, up to 30; `null` = no end is seen, or the place is farther than 80 km from the radar.
+On the rains of 27-30 December 2026 it was dry afterwards in 80 % of the promised cases and in 52 % of the others (cities one by one: 28 of 33). Later pictures keep checking it (`ends`: `said`, `right`);
+after 20 promises with less than 60 % right none is given any more.
+
 Expectations and grids are kept in `DATA_DIR/radar` for two years; the rule and `check` use the last 120 days. `GET /api/radar` returns the last state and `check`, the expectations against the METAR of the airports
 (`moving_here`: rain within 30 minutes of the picture by its motion; `or_near`: the same or rain within 30 km): `warnings`, `right`, `rains`, `caught`, `minutes_ahead`.
 `rule` is the rule in use: expect the rain `minutes_sooner`, and count rain within `near_km` as coming. From ten rains and ten warnings on the exporter picks
 every 6 hours the one of nine that caught the most rains while at least every second warning was right.
-`?place=<id>` returns one place: `time`, `dbz`, `minutes` (0 = it rains, null = not expected), `nearest_km`. Metrics: `weather_radar_last_picture_timestamp_seconds{radar}`, `weather_radar_errors_total{radar}`.
+`?place=<id>` returns one place: `time`, `dbz`, `minutes` (0 = it rains, null = not expected), `nearest_km`, `ends_in`. Metrics: `weather_radar_last_picture_timestamp_seconds{radar}`, `weather_radar_errors_total{radar}`.
 
 ## Metrics
 
@@ -253,6 +257,9 @@ before translation (`Girne` is Kyrenia, Кирения, Κερύνεια); Triko
 Central Europe and North America Open-Meteo interpolates it from hourly models, so it is an estimate, not a radar.
 `sea` is the nearest sea cell by the hour (`wave`, metres, and water `temperature`) for places marked `sea: true`, else
 `null`. `air.hours` has `aqi`, `dust` and the `pollen` in the air for the next 48 hours at most.
+
+`ensemble`: the chance of rain by the members of two ensembles, ECMWF (51) and ICON (40), twice a day, collected only to be compared with `precipitation_probability`: `time`, `hours`
+(24 or 6, local time), `ecmwf` and `icon` (% of the members with 0.2 mm or more), `ecmwf_1mm` and `icon_1mm`. Periods that have begun are left out. A request costs 9.1 calls.
 
 `spread` tells how far three models (ECMWF, GFS, ICON) disagree about the highest temperature of today and the next three days: `date`,
 `low`, `high` and `sure`, which is `false` from 4° on. Their usual difference at the place over the week before does not count. Asked every six hours.

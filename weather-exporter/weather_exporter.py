@@ -54,7 +54,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
-__version__ = "1.28.0"
+__version__ = "1.29.0"
 
 
 def load_config(path):
@@ -122,6 +122,7 @@ INTERVALS = {  # seconds between polls of each source (minimum 60)
     "air_global": 10800,  # the second opinion, a coarse grid
     "air_silam": 21600,  # computed once a day, a slow server
     "models": 21600,  # how far the weather models disagree
+    "ensemble": 43200,  # chances of rain by the ensembles, collected for a comparison
     "lessons": 86400,  # how wrong they were
     "roshydromet": 1800,
     "ims": 900,
@@ -148,7 +149,7 @@ RETRY_SECONDS = 300  # after a failure, try again this soon; twice as long after
 IDLE_SECONDS = int(setting("IDLE_SECONDS", "idle_seconds", 0))  # poll interval of a place without users; 0: every place counts as used
 ACTIVE_SECONDS = 3 * 3600  # a place stays in use this long after a request with `for`
 CHECK_SECONDS = 6 * 3600  # the models are asked this often when it is not a person who asks
-MODELS = ("forecast", "air_quality", "air_global", "air_silam", "marine", "models")  # computed a few times a day
+MODELS = ("forecast", "air_quality", "air_global", "air_silam", "marine", "models", "ensemble")  # computed a few times a day
 PLACE_FORECAST_SECONDS = 1800  # the forecast of the places without metrics
 MINUTE, HOUR, DAY = 60, 3600, 86400
 LIMITS = {  # what a service allows an address, (seconds, amount); a request for more than 10 variables is several for Open-Meteo
@@ -170,6 +171,8 @@ REFUSED_SECONDS = 3600  # after "401" or "403" the host is left alone this long:
 PAUSE_SECONDS = 120  # after "429 too many requests" the whole host is left alone this long, or as long as it says
 
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+ENSEMBLE_URL = "https://ensemble-api.open-meteo.com/v1/ensemble"
+ENSEMBLE_COST = 9.1  # every member is a variable: the service says so itself in X-RateLimit-Cost
 MARINE_URL = "https://marine-api.open-meteo.com/v1/marine"
 AIR_QUALITY_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
 PAST_FORECASTS_URL = "https://previous-runs-api.open-meteo.com/v1/forecast"  # what was forecast a day before
@@ -1295,6 +1298,8 @@ def json_part(name, data, now, offset=0):
         return json_marine(data)
     if name == "models":
         return json_models(data)
+    if name == "ensemble":
+        return {name: read_ensemble(data, now)}
     if name == "lessons":
         return {}  # see own_forecast
     if name == "warnings":
@@ -1311,6 +1316,8 @@ def cost(host, url):
     if host == "api.mymemory.translated.net":
         return len("".join(query.get("q", [])))
     if host == "open-meteo.com":
+        if url.startswith(ENSEMBLE_URL):
+            return ENSEMBLE_COST
         models = len(query.get("models", [""])[0].split(","))
         if "start_date" in query:
             first, last = (datetime.strptime(query[k][0], "%Y-%m-%d") for k in ("start_date", "end_date"))
@@ -1455,6 +1462,40 @@ def models_url(place=HOME):
     return FORECAST_URL + "?" + urllib.parse.urlencode({
         "latitude": place["latitude"], "longitude": place["longitude"], "timezone": place["timezone"], "past_days": COMPARED_PAST,
         "forecast_days": 4, "daily": "temperature_2m_max,temperature_2m_min,precipitation_sum,snowfall_sum", "hourly": "temperature_2m", "models": ",".join((*COMPARED, *EXTRA))})
+
+
+# --- Ensembles: the same forecast computed dozens of times from slightly different beginnings -------
+ENSEMBLES = {"ecmwf": ("ecmwf_ifs025", "ecmwf_ifs025_ensemble"), "icon": ("icon_seamless", "icon_seamless_eps")}  # name -> (asked, answered)
+ENSEMBLE_DAYS = 3
+ENSEMBLE_WET = (0.2, 1.0)  # mm in the period: a few drops, a rain
+ENSEMBLE_MEMBERS = 20  # fewer say nothing about chances
+
+
+def ensemble_url(place=HOME):
+    return ENSEMBLE_URL + "?" + urllib.parse.urlencode({
+        "latitude": place["latitude"], "longitude": place["longitude"], "timezone": place["timezone"], "forecast_days": ENSEMBLE_DAYS,
+        "hourly": "precipitation", "models": ",".join(asked for asked, _ in ENSEMBLES.values())})
+
+
+def read_ensemble(data, now):
+    """[{time, hours, ecmwf, icon, ecmwf_1mm, icon_1mm}]: the share of the members, %, with rain in the day and in its quarters.
+    A period that has begun is left out: its rain is partly known already. An hour is stamped with its end."""
+    hourly, offset = data.get("hourly") or {}, data.get("utc_offset_seconds") or 0
+    times, out = [local_ts(t, offset) for t in hourly.get("time") or []], []
+    members = {name: [v for k, v in hourly.items() if k.startswith("precipitation") and k.endswith("_" + answered)] for name, (_, answered) in ENSEMBLES.items()}
+    for hours in (24, 6):
+        for first in range(0, len(times) - hours, hours):
+            if times[first] is None or times[first] < now:
+                continue
+            row = {}
+            for name, columns in members.items():
+                sums = [sum(part) for c in columns if None not in (part := c[first + 1:first + hours + 1]) and len(part) == hours]
+                if len(sums) >= ENSEMBLE_MEMBERS:
+                    for ending, wet in zip(("", "_1mm"), ENSEMBLE_WET):
+                        row[name + ending] = round(100 * sum(mm >= wet for mm in sums) / len(sums))
+            if row:
+                out.append({"time": int(times[first]), "hours": hours, **row})
+    return out
 
 
 # --- Our own forecast: several models, each without its usual mistake at the station nearby --------
@@ -1697,6 +1738,9 @@ RADAR_ALIKE = 0.35  # share of the rain that must be found again in the next pic
 RADAR_KEEP_DAYS = 730  # nobody else keeps the pictures of Cyprus: two winters to try another way of reckoning on, about 100 MB a year
 RADAR_LEARN_DAYS = 120  # the rule and the check read only these: all of them would fill the memory
 RADAR_PROMISE = 30  # minutes from the picture: a warning is given when the rain is nearer. With 45 a third of the warnings was right, with 30 a half, and as many rains were caught
+RADAR_END_REACH = 80  # km from the radar: farther the picture is too coarse to tell where a rain ends
+RADAR_END_QUIET = 30  # minutes without rain that make an end: a shorter gap is only a pause
+RADAR_END_CASES, RADAR_END_RIGHT = 20, 0.6  # after so many promises of an end at least this share must have come true, otherwise none is given
 RADAR_NEAR = 30  # km: the cautious rule also counts rain this near, wherever it goes
 RADAR_RULES = [(early, near) for near in (0, 15, 30) for early in (0, 10, 20)]  # minutes the rain is expected sooner; km from which it is expected wherever it goes
 RADAR_RAINS = 10  # and as many warnings: before that the first rule is kept
@@ -1935,6 +1979,49 @@ def steering(seen, wind):
     return seen if fast < 15 or turn <= RADAR_TURN and fast <= 2 * slow + 15 else wind
 
 
+def wet_ahead(wet, motion, where, minutes):
+    """Whether it will rain over the point in `minutes`: what will be here then is now that far upwind; the further, the less exactly."""
+    east, north = (v * minutes / 60 for v in motion or (0, 0))
+    row, col, reach = where[0] + north / RADAR_CELL, where[1] - east / RADAR_CELL, (RADAR_AIM[0] + RADAR_AIM[1] * math.hypot(east, north)) / RADAR_CELL
+    around_it = range(int(-reach) - 1, int(reach) + 2)
+    return sum((int(row) + r, int(col) + c) in wet for r in around_it for c in around_it if math.hypot(int(row) + r + 0.5 - row, int(col) + c + 0.5 - col) <= reach) >= 2
+
+
+def rain_end(grid, motion, where):
+    """Minutes until the rain over the point is gone for RADAR_END_QUIET at least; None = it does not rain, or no end within RADAR_PROMISE is seen."""
+    middle = RADAR_SIDE / 2
+    if not motion or math.hypot(where[0] - middle, where[1] - middle) * RADAR_CELL > RADAR_END_REACH:
+        return None
+    wet = wet_cells(grid)
+    if not wet_ahead(wet, motion, where, 0):
+        return None
+    dry = 0
+    for minutes in range(3, RADAR_PROMISE + RADAR_END_QUIET + 1, 3):
+        dry = 0 if wet_ahead(wet, motion, where, minutes) else dry + 3
+        if dry > RADAR_END_QUIET:
+            return minutes - RADAR_END_QUIET
+    return None
+
+
+def ends_score(rows):
+    """How often a promised end came true, by the later pictures: {"said", "right"}. A place counts once in two hours."""
+    waiting, last, said, right = [], {}, 0, 0
+    for at, _, points, *_ in rows:
+        for task in waiting:
+            when, point, seen = task
+            if point in points and 27 * 60 <= at - when <= 50 * 60:
+                seen.append(points[point][1] == 0)
+        for when, _, seen in [t for t in waiting if at - t[0] > 50 * 60]:
+            if len(seen) > 1:
+                said, right = said + 1, right + (not any(seen))
+        waiting = [t for t in waiting if at - t[0] <= 50 * 60]
+        for point, found in points.items():
+            if len(found) > 3 and found[3] and at - last.get(point, -math.inf) >= 7200:
+                last[point] = at
+                waiting.append((at, point, []))
+    return {"said": said, "right": right}
+
+
 def rain_arrival(grid, motion, where):
     """(strongest echo over the point now, minutes until the rain is there: 0 = already, None = not expected, km to the nearest rain or None)."""
     def around(row, col):
@@ -1947,11 +2034,7 @@ def rain_arrival(grid, motion, where):
     near = round(near[0]) if near else None
     wet = wet_cells(grid)
     for minutes in range(0, RADAR_AHEAD + 1 if motion else 1, 3):
-        east, north = (v * minutes / 60 for v in motion or (0, 0))
-        # what will be here in `minutes` is now that far upwind; the further, the less exactly
-        row, col, reach = where[0] + north / RADAR_CELL, where[1] - east / RADAR_CELL, (RADAR_AIM[0] + RADAR_AIM[1] * math.hypot(east, north)) / RADAR_CELL
-        around_it = range(int(-reach) - 1, int(reach) + 2)
-        if sum((int(row) + r, int(col) + c) in wet for r in around_it for c in around_it if math.hypot(int(row) + r + 0.5 - row, int(col) + c + 0.5 - col) <= reach) >= 2:
+        if wet_ahead(wet, motion, where, minutes):
             return now, minutes, near
     return now, None, near
 
@@ -2022,7 +2105,7 @@ class Radar:
         self.clock, self.open_file, self.lock, self.samples = clock, open_file, threading.Lock(), None
         self.last, self.frames, self.state, self.errors = {}, {r: [] for r in RADARS}, {}, {r: 0 for r in RADARS}
         self.ask_wind, self.wind, self.wind_at = ask_wind, [], -math.inf
-        self.rule, self.learnt_at = RADAR_RULES[0], -math.inf
+        self.rule, self.learnt_at, self.ends = RADAR_RULES[0], -math.inf, {"said": 0, "right": 0}
         self.waiting = {}  # name of a file -> [when to ask, attempts made]
         self.points, self.spare, self.others = {r: {} for r in RADARS}, {r: {} for r in RADARS}, {}
         for p in points:
@@ -2074,13 +2157,13 @@ class Radar:
         seen = next((m for f in reversed(older) if (m := rain_motion(f[1], grid, at - f[0]))), None)
         wind = self.wind_aloft(at)
         motion = steering(seen, wind)
-        points = {p: rain_arrival(grid, motion, where) for p, where in self.points[radar].items()}
-        spare = {p: rain_arrival(grid, motion, where) for p, where in self.spare[radar].items()}
+        points = {p: (*rain_arrival(grid, motion, where), rain_end(grid, motion, where)) for p, where in self.points[radar].items()}
+        spare = {p: (*rain_arrival(grid, motion, where), rain_end(grid, motion, where)) for p, where in self.spare[radar].items()}
         with self.lock:
-            self.others.update({p: {"time": int(at), "dbz": d, "minutes": m, "nearest_km": k} for p, (d, m, k) in spare.items()})
+            self.others.update({p: {"time": int(at), "dbz": d, "minutes": m, "nearest_km": k, "ends_in": e} for p, (d, m, k, e) in spare.items()})
             self.frames[radar] = [*kept, (at, grid)]
             self.state[radar] = {"time": int(at), "wet_cells": len(wet_cells(grid)), "motion": motion, "seen": seen, "wind": wind,
-                                 "points": {p: {"dbz": d, "minutes": m, "nearest_km": k} for p, (d, m, k) in points.items()}}
+                                 "points": {p: {"dbz": d, "minutes": m, "nearest_km": k, "ends_in": e} for p, (d, m, k, e) in points.items()}}
         day = os.path.join(DATA_DIR, "radar", radar, time.strftime("%Y-%m-%d", time.gmtime(at)))
         os.makedirs(os.path.dirname(day), exist_ok=True)
         # the pictures are kept too: another way of reckoning can be tried on them
@@ -2134,7 +2217,7 @@ class Radar:
             for point in self.points[radar]:
                 kept = read_kept(f"stations/{point}.json.gz")
                 if kept and rows:
-                    yield (point, [(at, *points[point]) for at, _, points, *_ in rows if point in points],
+                    yield (point, [(at, *points[point][:3]) for at, _, points, *_ in rows if point in points],
                            [(int(datetime.strptime(t, "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).timestamp()), rained(w or "")) for t, (_, w) in sorted(kept["metar"].items())])
 
     def learn(self):
@@ -2142,6 +2225,8 @@ class Radar:
         if self.clock() - self.learnt_at >= RADAR_LEARN_SECONDS:
             self.learnt_at = self.clock()
             self.rule = radar_rule([c[1:] for c in self.cases()])
+            found = [ends_score(self.rows(radar)) for radar in RADARS]
+            self.ends = {k: sum(s[k] for s in found) for k in ("said", "right")}
 
     def place(self, place_id):
         """What the radar sees around a place, None = nothing is known about it."""
@@ -2149,12 +2234,13 @@ class Radar:
             found = [{"time": s["time"], **s["points"][place_id]} for s in self.state.values() if place_id in s["points"]]
             found += [self.others[place_id]] if place_id in self.others else []
         p = next((p for p in found if self.clock() - p["time"] <= RADAR_SILENT), found[0] if found else None)
-        return p and {**p, "minutes": radar_expected(self.rule, p["minutes"], p["nearest_km"])}
+        proven = self.ends["said"] < RADAR_END_CASES or self.ends["right"] >= RADAR_END_RIGHT * self.ends["said"]
+        return p and {**p, "minutes": radar_expected(self.rule, p["minutes"], p["nearest_km"]), "ends_in": p["ends_in"] if proven else None}
 
     def document(self):
         with self.lock:
             state = dict(self.state)
-        return {"radars": state, "check": self.check(), "promise_minutes": RADAR_PROMISE, "rule": {"minutes_sooner": self.rule[0], "near_km": self.rule[1]}}
+        return {"radars": state, "check": self.check(), "ends": self.ends, "promise_minutes": RADAR_PROMISE, "rule": {"minutes_sooner": self.rule[0], "near_km": self.rule[1]}}
 
     def metrics(self):
         m = Metrics()
@@ -2653,7 +2739,8 @@ def fetch_history(place):
 def sources(place=HOME, warnings=True):
     """name -> (fetch() -> raw data, build(metrics, data)) for the enabled sources."""
     out = {"forecast": (lambda: read_forecast(http_get(forecast_url(place))), build_forecast),
-           "models": (lambda: json.loads(http_get(models_url(place))), no_metrics)}
+           "models": (lambda: json.loads(http_get(models_url(place))), no_metrics),
+           "ensemble": (lambda: json.loads(http_get(ensemble_url(place))), no_metrics)}
     stations, airport = thermometers(place), nearest(place, RAIN_RADIUS, False)
     if stations or airport:
         out["lessons"] = (lambda: fetch_lessons(place, stations, airport), no_metrics)
@@ -2838,7 +2925,7 @@ class Poller:
                "location": {**{k: self.place[k] for k in ("id", "name", "latitude", "longitude")}, "timezone": self.place["timezone"]},
                "utc_offset_seconds": next((d.get("utc_offset_seconds") or 0 for name, d, _, _ in snapshot if name == "forecast" and d), 0),
                "current": None, "hourly": [], "daily": [], "station": None, "air": None, "air_global": None, "air_silam": None, "air_station": None, "official": None, "warnings": None,
-               "minutes": [], "sea": None, "spread": None, "own": None, "rain_check": None, "snow_check": None, "snow_before": None, "thaw_before": None,
+               "minutes": [], "sea": None, "spread": None, "ensemble": None, "own": None, "rain_check": None, "snow_check": None, "snow_before": None, "thaw_before": None,
                "sources": {name: {"ok": ok, "updated": None if at is None else round(at)} for name, _, ok, at in snapshot}}
         offset = out["utc_offset_seconds"]
         for name, data, _, _ in snapshot:
