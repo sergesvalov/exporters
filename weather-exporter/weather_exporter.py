@@ -54,7 +54,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
-__version__ = "1.30.0"
+__version__ = "1.31.0"
 
 
 def load_config(path):
@@ -515,7 +515,10 @@ DAILY = {"temperature_2m_max": "temperature_max", "temperature_2m_min": "tempera
          "precipitation_sum": "precipitation", "precipitation_probability_max": "precipitation_probability",
          "wind_speed_10m_max": "wind_speed", "wind_gusts_10m_max": "wind_gust", "uv_index_max": "uv_index",
          "weather_code": "code", "snowfall_sum": "snowfall"}
-PAST_HOURS = 18  # the forecast also brings the hours just gone: did snow fall at night, did it thaw
+PAST_HOURS = 72  # the forecast also brings the hours just gone: did snow fall at night, did it thaw, how much the walls have cooled
+THAW_HOURS = 18
+# A flat without heating at 8:00 by the mean outside of the last 72 hours; two rooms in Paphos, two winters, usual mistake 0.6 degrees.
+FLAT_SLOPE, FLAT_BASE, FLAT_DAY = 0.6, 11.2, 2  # by the middle of the day the rooms were 2 degrees warmer
 
 
 OF_THE_HOUR_BEFORE = ("precipitation", "precipitation_probability", "snowfall", "wind_gusts_10m")
@@ -546,12 +549,27 @@ def read_forecast(text):
 
 
 def json_past_hours(block):
-    """`snow_before`: cm of snow in the last 12 hours; `thaw_before`: it was wet above zero in the last PAST_HOURS. None = not known."""
+    """`snow_before`: cm of snow in the last 12 hours; `thaw_before`: it was wet above zero in the last THAW_HOURS. None = not known."""
     if not block:
         return {"snow_before": None, "thaw_before": None}
     rows = [{k: number(block[k][i]) for k in ("temperature_2m", "precipitation", "snowfall", "snow_depth")} for i in range(len(block["time"]))]
     return {"snow_before": round(sum(h["snowfall"] or 0 for h in rows[-12:]), 1),
-            "thaw_before": any((h["temperature_2m"] or 0) >= 1 and ((h["precipitation"] or 0) >= 0.2 or (h["snow_depth"] or 0) >= 0.01) for h in rows)}
+            "thaw_before": any((h["temperature_2m"] or 0) >= 1 and ((h["precipitation"] or 0) >= 0.2 or (h["snow_depth"] or 0) >= 0.01) for h in rows[-THAW_HOURS:])}
+
+
+def flat_temperature(data, offset):
+    """How warm a flat without heating is, degrees: `day` in the middle of this day, `morning` at the next 8:00. None = hours are missing."""
+    rows = [h for part in ("past_hourly", "hourly") for h in json_rows(data.get(part), {"temperature_2m": "temperature"}, offset, "time") if h["time"] is not None]
+    if not data.get("past_hourly") or not data.get("hourly") or not data["hourly"].get("time"):
+        return None
+    start = local_ts(data["hourly"]["time"][0], offset)
+    eight = start + (8 * 3600 - (start + (offset or 0)) % 86400) % 86400
+
+    def at(when):
+        found = [h["temperature"] for h in rows if when - 72 * 3600 <= h["time"] < when and h["temperature"] is not None]
+        return FLAT_SLOPE * sum(found) / 72 + FLAT_BASE if len(found) == 72 else None
+    day, morning = at(start), at(eight)
+    return None if day is None or morning is None else {"day": round(day + FLAT_DAY, 1), "morning": round(morning, 1)}
 
 
 def json_rows(block, names, offset, time_key):
@@ -578,6 +596,7 @@ def json_forecast(data):
             "hourly": json_rows(data.get("hourly"), HOURLY, offset, "time"),
             "daily": json_rows(data.get("daily"), DAILY, offset, "date"),
             "minutes": json_minutes(data.get("minutely_15"), offset),
+            "flat": flat_temperature(data, offset),
             **json_past_hours(data.get("past_hourly"))}
 
 
@@ -2962,7 +2981,7 @@ class Poller:
                "location": {**{k: self.place[k] for k in ("id", "name", "latitude", "longitude")}, "timezone": self.place["timezone"]},
                "utc_offset_seconds": next((d.get("utc_offset_seconds") or 0 for name, d, _, _ in snapshot if name == "forecast" and d), 0),
                "current": None, "hourly": [], "daily": [], "station": None, "air": None, "air_global": None, "air_silam": None, "air_station": None, "official": None, "warnings": None,
-               "minutes": [], "sea": None, "spread": None, "ensemble": None, "own": None, "rain_check": None, "snow_check": None, "snow_before": None, "thaw_before": None,
+               "minutes": [], "sea": None, "spread": None, "ensemble": None, "own": None, "rain_check": None, "snow_check": None, "snow_before": None, "thaw_before": None, "flat": None,
                "sources": {name: {"ok": ok, "updated": None if at is None else round(at)} for name, _, ok, at in snapshot}}
         offset = out["utc_offset_seconds"]
         for name, data, _, _ in snapshot:
@@ -2971,6 +2990,8 @@ class Poller:
                     out.update(json_part(name, data, now, offset))
                 except Exception as e:  # one odd source must not take the others down
                     log(f"{name}: no JSON: {type(e).__name__}: {e}")
+        if country_of(self.place["id"]):
+            out["flat"] = None  # checked in Cyprus only, elsewhere the houses are heated
         parts = {name: data for name, data, _, _ in snapshot if data is not None}
         if "lessons" in parts and "models" in parts:
             try:

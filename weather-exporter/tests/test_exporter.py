@@ -983,13 +983,27 @@ class LessonsTest(unittest.TestCase):
 
     def test_hours_just_gone(self):
         n = wx.PAST_HOURS + wx.FORECAST_HOURS + 1
-        hourly = {"time": list(range(n)), "temperature_2m": [2] * 3 + [-4] * (n - 3), "precipitation": [0] * n, "snowfall": [0.5] * n, "snow_depth": [0.05] * n}
+        hourly = {"time": list(range(n)), "temperature_2m": [-4] * 60 + [2] * 3 + [-4] * (n - 63), "precipitation": [0] * n, "snowfall": [0.5] * n, "snow_depth": [0.05] * n}
         data = wx.read_forecast(json.dumps({"hourly": hourly}))
         self.assertEqual((data["hourly"]["time"][0], len(data["hourly"]["snowfall"])), (wx.PAST_HOURS, wx.FORECAST_HOURS), "the first hour is still the current one")
         self.assertEqual(wx.json_past_hours(data["past_hourly"]), {"snow_before": 6.0, "thaw_before": True})
+        self.assertFalse(wx.json_past_hours(dict(data["past_hourly"], temperature_2m=[2] * 3 + [-4] * (wx.PAST_HOURS - 3)))["thaw_before"], "it thawed three days ago")
         cold = dict(data["past_hourly"], temperature_2m=[-4] * wx.PAST_HOURS)
         self.assertFalse(wx.json_past_hours(cold)["thaw_before"])
         self.assertEqual(wx.json_past_hours(None), {"snow_before": None, "thaw_before": None})
+
+    def test_a_flat_without_heating(self):
+        def flat(first, hole=None):  # three days of 10 degrees, then 4; the first hour of the forecast is `first` o'clock
+            times = [f"2026-12-{27 + (first + i) // 24:02d}T{(first + i) % 24:02d}:00" for i in range(72 + 24)]
+            hourly = {"time": times, "temperature_2m": [10] * 72 + [4] * 24}
+            if hole is not None:
+                hourly["temperature_2m"][hole] = None
+            return wx.flat_temperature({"past_hourly": {k: v[:72] for k, v in hourly.items()}, "hourly": {k: v[72:] for k, v in hourly.items()}}, 7200)
+        self.assertEqual(flat(20), {"day": 19.2, "morning": 16.6}, "twelve cold hours until 8:00")
+        self.assertEqual(flat(8), {"day": 19.2, "morning": 17.2}, "at 8:00 it is this morning")
+        self.assertIsNone(flat(20, hole=50))
+        self.assertIsNone(wx.flat_temperature({"hourly": {"time": []}}, 7200))
+        self.assertIn("past_hours=72", wx.forecast_url())
 
     def test_nothing_is_shown_without_a_proof(self):
         self.assertIsNone(self.learn(40)["models"], "too few days")

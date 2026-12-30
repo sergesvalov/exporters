@@ -279,6 +279,7 @@ wettest hour is this one. `null` = no airport, too few days, or counting has not
 
 An hour is named by its start: `time` 14:00 is 14:00-15:00. Open-Meteo stamps precipitation, its chance, snowfall and gusts with the end of the hour, so they are moved by one hour, in the metrics and in the history too.
 `snow_before` is the snow of the last 12 hours, cm, and `thaw_before` whether it was wet above zero in the last 18; `snowfall` of an hour and of a day is in cm, `snow_depth` in m.
+`flat` is how warm a flat without heating is, °C: `day` in the middle of this day, `morning` at the next 8:00, by the mean temperature outside of 72 hours (`FLAT_SLOPE`, `FLAT_BASE`; two rooms in Paphos, two winters). `null` = not in Cyprus or hours are missing.
 `snow_check` is the same as `rain_check` for days with 1 cm of snow or more, only when a model promises it; compared with SN, SG and PL in the METAR.
 
 `rain_check` tells for the next days how many models (`models` of `of`) promise 1 mm or more, and on how many of the past days with the same number
