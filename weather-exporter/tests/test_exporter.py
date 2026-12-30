@@ -18,6 +18,7 @@ from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
 from io import BytesIO, StringIO
+from zoneinfo import ZoneInfo
 
 # The module reads its settings at import: start from a clean environment.
 for _name in list(os.environ):
@@ -29,7 +30,7 @@ for _name in list(os.environ):
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
-import weather_exporter as wx  # noqa: E402
+from parts import wx  # noqa: E402
 import weather_engine as we  # noqa: E402
 
 wx.GAPS, wx.GAP, wx.SPREAD = {}, 0, 0  # the tests of the pace set their own
@@ -816,7 +817,7 @@ class LessonsTest(unittest.TestCase):
             hourly[f"temperature_2m_previous_day1_{m}"] = [true(t) + off + noise * ((t.toordinal() * (k + 3)) % 7 - 3) for t in times]
             hourly[f"precipitation_previous_day1_{m}"] = [0.1 if rainy(t) or k == 0 and t.toordinal() % 3 == 1 else 0 for t in times]
         csv_ = "station,valid,tmpc,wxcodes\n" + "".join(
-            f"LCPH,{t.replace(tzinfo=wx.ZoneInfo(zone)).astimezone(timezone.utc):%Y-%m-%d %H:%M},{true(t)},{'-SHRA' if rainy(t) and t.hour == 5 else 'VCTS' if t.hour == 9 else 'M'}\n" for t in times)
+            f"LCPH,{t.replace(tzinfo=ZoneInfo(zone)).astimezone(timezone.utc):%Y-%m-%d %H:%M},{true(t)},{'-SHRA' if rainy(t) and t.hour == 5 else 'VCTS' if t.hour == 9 else 'M'}\n" for t in times)
         return we.lessons({"hourly": hourly}, we.days_seen(wx.read_past_metar(csv_), zone), "LCPH")
 
     def test_usual_mistakes_are_taken_off(self):

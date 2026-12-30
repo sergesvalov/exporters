@@ -4,7 +4,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
 WORKDIR /app
-COPY weather_exporter.py weather_engine.py ./
+COPY weather_*.py ./
 
 # Fixed uid, like the other exporters of this repository.
 RUN adduser -D -H -u 10001 exporter && mkdir /data && chown exporter /data

@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import weather_exporter as wx  # noqa: E402
+from parts import wx  # noqa: E402
 import weather_engine as we  # noqa: E402
 
 DAYS, FIRST = 95, datetime(2026, 9, 1)

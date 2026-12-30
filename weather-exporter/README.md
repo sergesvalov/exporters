@@ -137,6 +137,19 @@ With `DATA_DIR` the past is fetched once and then read from the files (gzip JSON
   station readings): temperature, humidity, precipitation, weather code, clouds, wind and gusts. A year costs 26 calls, one is asked a minute and only while less than
   30 % of the limit is used. A new year is added a week after its end.
 
+## Files
+
+All of them lie in one folder; only the standard library is needed.
+
+| File | What is in it |
+|---|---|
+| `weather_exporter.py` | which sources are asked and when, `/api/weather`, `/metrics` |
+| `weather_common.py` | settings, addresses, the pace and the limits of the requests, files on the disk |
+| `weather_forecast.py` | Open-Meteo, ensembles, our own forecast with what has been learnt |
+| `weather_services.py` | national services, airports, stations, air quality networks |
+| `weather_radar.py` | the radars of Cyprus |
+| `weather_engine.py` | learning, a process of its own |
+
 ## Engine
 
 `weather_engine.py` is a process of its own: it learns, the exporter collects and applies. It never goes to the internet (run it with `network_mode: none`), reads `DATA_DIR` and writes the SQLite
