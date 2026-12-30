@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import gzip
 import json
 import os
@@ -29,6 +30,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
 import weather_exporter as wx  # noqa: E402
+import weather_engine as we  # noqa: E402
 
 wx.GAPS, wx.GAP, wx.SPREAD = {}, 0, 0  # the tests of the pace set their own
 
@@ -815,7 +817,7 @@ class LessonsTest(unittest.TestCase):
             hourly[f"precipitation_previous_day1_{m}"] = [0.1 if rainy(t) or k == 0 and t.toordinal() % 3 == 1 else 0 for t in times]
         csv_ = "station,valid,tmpc,wxcodes\n" + "".join(
             f"LCPH,{t.replace(tzinfo=wx.ZoneInfo(zone)).astimezone(timezone.utc):%Y-%m-%d %H:%M},{true(t)},{'-SHRA' if rainy(t) and t.hour == 5 else 'VCTS' if t.hour == 9 else 'M'}\n" for t in times)
-        return wx.lessons({"hourly": hourly}, wx.days_seen(wx.read_past_metar(csv_), zone), "LCPH")
+        return we.lessons({"hourly": hourly}, we.days_seen(wx.read_past_metar(csv_), zone), "LCPH")
 
     def test_usual_mistakes_are_taken_off(self):
         found = self.learn()
@@ -836,7 +838,7 @@ class LessonsTest(unittest.TestCase):
         off = lambda m, t: (3 if 12 <= t.hour < 18 else 0) if m == "best_match" else (extra or {}).get(m, 1 + (t.toordinal() * 7 % 5 - 2) / 2)  # noqa: E731
         hourly = {"time": [t.strftime("%Y-%m-%dT%H:%M") for t in times], **{f"temperature_2m_previous_day1_{m}": [10 + t.hour / 4 + off(m, t) for t in times] for m in (*wx.LEARN_FROM, *(extra or {}))}}
         reports = {t.strftime("%Y-%m-%d %H:%M"): [10 + t.hour / 4, None if sparse else ""] for t in times if t.hour in hours}
-        return wx.lessons({"hourly": hourly}, {} if sparse else wx.days_seen(reports, "UTC"), "x", wx.hours_seen(reports, "UTC"), sparse)
+        return we.lessons({"hourly": hourly}, {} if sparse else we.days_seen(reports, "UTC"), "x", we.hours_seen(reports, "UTC"), sparse)
 
     def test_every_hour_has_its_own_mistake(self):
         found = self.hourly_lesson()
@@ -866,7 +868,7 @@ class LessonsTest(unittest.TestCase):
         times = [datetime(2026, 9, 1) + timedelta(hours=h) for h in range(24 * days)]
         wet = lambda i: i // 4 * 7 % 10 < rains if i % 4 == 0 else i * 7 % 10 < dry  # noqa: E731
         hourly = {"time": [(t + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M") for t in times], "probability": [said if i % 4 == 0 else 0 for i in range(len(times))]}
-        return wx.chance_lessons(hourly, {t.strftime("%Y-%m-%d %H:%M"): [10, "-RA" if wet(i) else ""] for i, t in enumerate(times)}, "UTC")
+        return we.chance_lessons(hourly, {t.strftime("%Y-%m-%d %H:%M"): [10, "-RA" if wet(i) else ""] for i, t in enumerate(times)}, "UTC")
 
     def test_a_chance_is_what_came_true(self):
         table = self.chances(4)["hour"]
@@ -876,7 +878,7 @@ class LessonsTest(unittest.TestCase):
         self.assertIsNone(self.chances(9)["hour"], "the model is as good")
         self.assertIsNone(self.chances(4, dry=3)["hour"], "snowflakes on dry days")
         self.assertIsNone(self.chances(4, days=40)["hour"], "too few days")
-        self.assertEqual([y for _, y in wx.chance_table([(2, True), (40, False), (95, True)] * 20, 0)], [100, 100, 100], "never falling")
+        self.assertEqual([y for _, y in we.chance_table([(2, True), (40, False), (95, True)] * 20, 0)], [100, 100, 100], "never falling")
         hourly, daily = [{"precipitation_probability": 90}], [{"precipitation_probability": 90} for _ in range(6)]
         wx.rain_chances({"hour": table, "half": None, "day": [[90, 77]]}, hourly, daily)
         self.assertEqual((hourly[0]["chance_half"], [d.get("chance") for d in daily]), (None, [77] * 4 + [None] * 2))
@@ -886,11 +888,11 @@ class LessonsTest(unittest.TestCase):
         for h in range(1500):
             now = 0.8 * now + rnd.gauss(0, 1)
             miss[h] = now
-        found = wx.fresh_weights(miss)
+        found = we.fresh_weights(miss)
         self.assertTrue(0.6 < found[0] < 0.8 and found == sorted(found, reverse=True) and found[5] < 0.35, found)
-        self.assertIsNone(wx.fresh_weights({h: rnd.gauss(0, 1) for h in range(1500)}), "tomorrow's mistake has nothing to do with today's")
-        self.assertEqual((wx.fresh_weights({}), wx.fresh_weights({h: 1.0 for h in range(50)})), (None, None))
-        rare = wx.fresh_weights({h: v for h, v in miss.items() if h % 3 == 0})
+        self.assertIsNone(we.fresh_weights({h: rnd.gauss(0, 1) for h in range(1500)}), "tomorrow's mistake has nothing to do with today's")
+        self.assertEqual((we.fresh_weights({}), we.fresh_weights({h: 1.0 for h in range(50)})), (None, None))
+        rare = we.fresh_weights({h: v for h, v in miss.items() if h % 3 == 0})
         self.assertTrue(rare is None or rare[0] > rare[2], "a station that reports every three hours")
 
     def test_next_hours_follow_the_thermometer(self):
@@ -923,7 +925,7 @@ class LessonsTest(unittest.TestCase):
         hourly = {"time": [t.strftime("%Y-%m-%dT%H:%M") for t in times], "probability": [60] * len(times),
                   **{f"precipitation_previous_day1_{m}": [0.2 if wet(t) else 0 for t in times] for m in wx.LEARN_FROM}}
         reports = {t.strftime("%Y-%m-%d %H:%M"): [10, "-RA" if wet(t) and t.hour == 5 else ""] for t in times}
-        curve = wx.chance_lessons(hourly, reports, "UTC")["amount"]
+        curve = we.chance_lessons(hourly, reports, "UTC")["amount"]
         self.assertTrue(wx.chance_by_amount(curve, 0) < 10 and wx.chance_by_amount(curve, 5) > 90, curve)
         daily = [{"date": "2026-12-01", "precipitation_probability": 60, "precipitation": 5}, {"date": "2026-12-02", "precipitation_probability": 60, "precipitation": 0}]
         models = {"time": ["2026-12-01", "2026-12-02"], **{f"precipitation_sum_{m}": [5, 0] for m in wx.COMPARED}}
@@ -932,23 +934,34 @@ class LessonsTest(unittest.TestCase):
         self.assertTrue(daily[0]["chance"] > 90 and daily[1]["chance"] == 40, "a day is not drier than its hour")
         wx.rain_chances({"day": [[60, 33]], "amount": curve}, hour, daily, {})
         self.assertEqual(daily[0]["chance"], 33, "too few models: the counted chance of one")
-        self.assertIsNone(wx.amount_curve([(1, True)] * 40), "never dry")
-        self.assertIsNone(wx.amount_curve([(1, False), (0, True)] * 20), "more rain promised, less rain came")
-        self.assertIsNone(wx.chance_lessons({k: v for k, v in hourly.items() if "icon" not in k}, reports, "UTC")["amount"], "three models are too few")
+        self.assertIsNone(we.amount_curve([(1, True)] * 40), "never dry")
+        self.assertIsNone(we.amount_curve([(1, False), (0, True)] * 20), "more rain promised, less rain came")
+        self.assertIsNone(we.chance_lessons({k: v for k, v in hourly.items() if "icon" not in k}, reports, "UTC")["amount"], "three models are too few")
 
     def test_thermometer_and_rain_of_two_stations(self):
         town, airport = {"id": "27612"}, {"id": "UUWW"}
-        asked = []
-        past = types.SimpleNamespace(get=lambda s, zone: asked.append(s["id"]) or ({"hourly": {}}, {}))
-        with unittest.mock.patch.object(wx, "PAST", past):
-            found = wx.fetch_lessons({"timezone": "UTC"}, [town], airport)
-            self.assertEqual((asked, found["station"], found["seen"]), (["UUWW", "27612"], "27612", None))
-            asked.clear()
-            wx.fetch_lessons({"timezone": "UTC"}, [airport], airport)
-            self.assertEqual(asked, ["UUWW"])
-            asked.clear()
-            wx.fetch_lessons({"timezone": "UTC"}, [airport, town], airport)
-            self.assertEqual(asked, ["UUWW", "27612"], "the airport has no full days")
+        asked, days = [], {"UUWW": 0, "27612": 0}
+
+        def read(s):
+            asked.append(s["id"])
+            return {**wx.NOTHING_LEARNT, "station": s["id"], "days": days[s["id"]]}, None, {"hourly": {}}, {}
+        with unittest.mock.patch.object(we, "thermometers", lambda p: p["t"]), unittest.mock.patch.object(we, "nearest", lambda *a: airport):
+            learn = lambda *stations: (asked.clear(), we.learn_place({"timezone": "UTC", "t": stations}, read), list(asked))[1:]  # noqa: E731
+            found, order = learn(town)
+            self.assertEqual((order, found["station"], found["seen"]), (["UUWW", "27612"], "27612", None))
+            self.assertEqual(learn(airport, town)[0]["station"], "27612", "the airport has no full days")
+            days["UUWW"] = 60
+            self.assertEqual(learn(airport, town)[0]["station"], "UUWW")
+
+    def test_only_what_teaches_is_collected(self):
+        first, second, rain = {"id": "LLIB"}, {"id": "40100"}, {"id": "LLHA"}
+        asked, known = [], {}
+        with unittest.mock.patch.object(wx, "PAST", types.SimpleNamespace(collect=lambda s, zone: asked.append(s["id"]))), \
+                unittest.mock.patch.object(wx, "TAUGHT", types.SimpleNamespace(lessons=lambda p: {**wx.NOTHING_LEARNT, **known})):
+            for known, expected in (({}, ["LLHA", "LLIB", "40100"]), ({"days": 60, "station": "LLIB"}, ["LLHA", "LLIB"]), ({"days": 60, "station": "40100"}, ["LLHA", "40100"])):  # noqa: B007
+                asked.clear()
+                wx.collect_past({"id": "x", "timezone": "UTC"}, [first, second], rain)
+                self.assertEqual(asked, expected)
 
     def test_promised_snow_is_checked_apart(self):
         days = [f"2026-11-{d:02}" for d in range(1, 31)]
@@ -959,19 +972,22 @@ class LessonsTest(unittest.TestCase):
             hourly[f"snowfall_previous_day1_{m}"] = [0.1 if i // 24 % 2 == 0 or k == 0 else 0 for i in range(720)]
         csv_ = "station,valid,tmpc,wxcodes\n" + "".join(
             f"UUWW,{d} {h:02}:00,-3,{('-SN' if i % 2 == 0 else '-RA' if i % 4 == 1 else 'M') if h == 6 else 'M'}\n" for i, d in enumerate(days) for h in range(24))
-        found = wx.lessons({"hourly": hourly}, wx.days_seen(wx.read_past_metar(csv_), "UTC"), "UUWW")
+        found = we.lessons({"hourly": hourly}, we.days_seen(wx.read_past_metar(csv_), "UTC"), "UUWW")
         self.assertEqual(found["snow"], {"4": [15, 15], "1": [0, 15]}, "rain is no snow")
         columns = {"time": ["2026-12-01", "2026-12-02"], **{f"snowfall_sum_{m}": [2, 0] for m in wx.COMPARED}}
         daily = [{"date": "2026-12-01", "snowfall": 1.5}, {"date": "2026-12-02", "snowfall": 0}]
         self.assertEqual(wx.own_forecast(found, {"daily": columns}, daily)["snow_check"], [{"date": "2026-12-01", "models": 4, "of": 4, "came": 15, "days": 15}])
 
     def test_days_of_the_airport_are_given_to_the_reader(self):
-        lesson = {"station": "LCPH", "seen": {"2026-12-26": (5, 18, True, False)}}
-        poller = types.SimpleNamespace(lock=threading.Lock(), sources=[types.SimpleNamespace(name="lessons", data=lesson)])
-        places = types.SimpleNamespace(pollers={}, main=poller)
-        self.assertEqual(wx.Places.days_seen(places, "paphos"), {"station": "LCPH", "days": lesson["seen"]})
-        poller.sources[0].data = None
-        self.assertIsNone(wx.Places.days_seen(places, "paphos"), "not read yet")
+        with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.object(wx, "DATA_DIR", folder), unittest.mock.patch.object(wx, "TAUGHT", wx.Taught()):
+            places = types.SimpleNamespace(pollers={}, main=types.SimpleNamespace(place={"id": "paphos"}))
+            self.assertIsNone(wx.Places.days_seen(places, "paphos"), "nothing is learnt yet")
+            with contextlib.closing(we.open_db()) as db, db:
+                we.teach(db, "place:paphos", {"station": "LCPH", "seen": {"2026-12-26": (5, 18, True, False)}}, NOW)
+            self.assertEqual(wx.Places.days_seen(places, "paphos"), {"station": "LCPH", "days": {"2026-12-26": [5, 18, True, False]}})
+            with open(os.path.join(folder, wx.ENGINE_DB), "wb") as f:
+                f.write(b"not a database")
+            self.assertIsNone(wx.Places.days_seen(places, "paphos"), "a broken file is as none")
 
     def test_an_hour_is_named_by_its_start(self):
         raw = {"time": [0, 3600, 7200, 10800], "temperature_2m": [1, 2, 3, 4], "precipitation": [9, 0, 5, 0], "precipitation_probability": [90, 10, 80, 5],
@@ -1008,8 +1024,8 @@ class LessonsTest(unittest.TestCase):
     def test_nothing_is_shown_without_a_proof(self):
         self.assertIsNone(self.learn(40)["models"], "too few days")
         self.assertIsNone(self.learn(miss=dict.fromkeys(self.MISS, 0.0))["models"], "Open-Meteo is as good")
-        self.assertEqual(wx.lessons({}, {})["days"], 0)
-        self.assertEqual(wx.own_forecast(wx.lessons({}, {}), {}, []), {"own": None, "rain_check": None, "snow_check": None})
+        self.assertEqual(we.lessons({}, {})["days"], 0)
+        self.assertEqual(wx.own_forecast(we.lessons({}, {}), {}, []), {"own": None, "rain_check": None, "snow_check": None})
 
     def test_past_days_are_asked_once_and_kept(self):
         now, asked = [datetime(2026, 12, 27, 12, tzinfo=timezone.utc).timestamp()], []
@@ -1025,11 +1041,11 @@ class LessonsTest(unittest.TestCase):
                 return json.dumps({"hourly": {"time": [f"2026-12-{day}T00:00"], "precipitation_probability": [day]}})
             return json.dumps({"hourly": {"time": [f"2026-12-{day}T00:00"], **{f"temperature_2m_previous_day1_{m}": [day] for m in wx.EXTRA}}})
         with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.object(wx, "http_get", source), unittest.mock.patch.object(wx, "DATA_DIR", folder):
-            get = lambda: wx.Past(lambda: now[0], 0).get({"id": "LCPH", "latitude": 1, "longitude": 2}, "UTC")  # noqa: E731 - every time as after a restart
+            get = lambda: (wx.Past(lambda: now[0], 0).collect({"id": "LCPH", "latitude": 1, "longitude": 2}, "UTC"), we.kept("LCPH", "UTC", now[0]))[1]  # noqa: E731 - every time as after a restart
             get()
             both = ({"hourly": {"time": ["2026-12-26T00:00", "2026-12-27T00:00"], **{f"temperature_2m_previous_day1_{m}": [26, 27] for m in wx.EXTRA}, "probability": [26, 27]}},
                     {f"2026-12-{day} {h:02}:00": [h, "-RA" if h == 3 else ""] for day in (26, 27) for h in range(22)})
-            self.assertEqual(wx.days_seen(get()[1], "UTC"), {"2026-12-26": (0, 21, True, False), "2026-12-27": (0, 21, True, False)})
+            self.assertEqual(we.days_seen(get()[1], "UTC"), {"2026-12-26": (0, 21, True, False), "2026-12-27": (0, 21, True, False)})
             self.assertEqual(get(), both, "the sources are silent: the kept days are used")
             now[0] += 30 * 86400
             self.assertRaises(OSError, get)
@@ -1065,7 +1081,9 @@ class LessonsTest(unittest.TestCase):
         with unittest.mock.patch.object(wx, "STATIONS", [dict(near, latitude=wx.LATITUDE + 1), near, dict(near, id="17600"), dict(near, country="ru")]):
             self.assertEqual([s["id"] for s in wx.thermometers(wx.HOME)], ["LCPH", "17600"])
             self.assertEqual([s["id"] for s in wx.thermometers(dict(wx.HOME, learn="17600"))], ["17600"])
-            self.assertIn("lessons", wx.sources())
+            with unittest.mock.patch.object(wx, "DATA_DIR", "x"):
+                self.assertIn("lessons", wx.sources())
+            self.assertNotIn("lessons", wx.sources(), "there is no place to keep the past")
             self.assertEqual(wx.thermometers(dict(wx.HOME, id="il-haifa")), [])
         far = dict(near, latitude=wx.LATITUDE + .23)  # 26 km
         with unittest.mock.patch.object(wx, "STATIONS", [far, dict(near, id="17600")]):
@@ -1347,7 +1365,7 @@ class RadarTest(unittest.TestCase):
             self.assertTrue(radar.take(name(NOW + 600)))
             now[0] += 600
             self.assertFalse(radar.take(name(NOW + 1200)), "it is dry around: one in a quarter of an hour is enough")
-            rows = list(radar.rows("PFO"))
+            rows = list(we.radar_rows("PFO", now[0]))
             self.assertEqual([r[1] for r in rows], [None, [36.0, 12.0], None])
             self.assertEqual(radar.document()["radars"]["PFO"]["wet_cells"], 0)
             self.assertIn('weather_radar_last_picture_timestamp_seconds{radar="PFO"}', radar.metrics())
@@ -1355,7 +1373,7 @@ class RadarTest(unittest.TestCase):
             kept = files()
             now[0] += 200 * wx.DAY
             radar.forget("PFO")
-            self.assertEqual((list(radar.rows("PFO")), files()), ([], kept), "kept, but too old to learn from")
+            self.assertEqual((list(we.radar_rows("PFO", now[0])), files()), ([], kept), "kept, but too old to learn from")
             now[0] += 600 * wx.DAY
             radar.forget("PFO")
             self.assertEqual(files(), 0)
@@ -1397,14 +1415,14 @@ class RadarTest(unittest.TestCase):
     def test_promised_ends_are_checked(self):
         def rows(after):
             return [(NOW, None, {"a": (35, 0, 1, 12)}), *((NOW + 60 * n, None, {"a": (0, after, 5, None)}) for n in (10, 30, 40, 55))]
-        self.assertEqual(wx.ends_score(rows(None)), {"said": 1, "right": 1})
-        self.assertEqual(wx.ends_score(rows(0)), {"said": 1, "right": 0})
-        self.assertEqual(wx.ends_score([(NOW, None, {"a": (35, 0, 1)})]), {"said": 0, "right": 0}, "rows of the older version")
+        self.assertEqual(we.ends_score(rows(None)), {"said": 1, "right": 1})
+        self.assertEqual(we.ends_score(rows(0)), {"said": 1, "right": 0})
+        self.assertEqual(we.ends_score([(NOW, None, {"a": (35, 0, 1)})]), {"said": 0, "right": 0}, "rows of the older version")
         radar = wx.Radar([self.LCPH], lambda: NOW, ask_wind=lambda: NO_WIND)
         radar.state["PFO"] = {"time": NOW, "points": {"LCPH": {"dbz": 35, "minutes": 0, "nearest_km": 1, "ends_in": 12}}}
         self.assertEqual(radar.place("LCPH")["ends_in"], 12)
-        radar.ends = {"said": 20, "right": 11}
-        self.assertIsNone(radar.place("LCPH")["ends_in"], "it was wrong too often")
+        with unittest.mock.patch.object(wx, "TAUGHT", types.SimpleNamespace(get=lambda name: {"ends": {"said": 20, "right": 11}})):
+            self.assertIsNone(radar.place("LCPH")["ends_in"], "it was wrong too often")
 
     def test_file_that_is_not_there_yet(self):
         now, asked = [NOW], []
@@ -1448,44 +1466,46 @@ class RadarTest(unittest.TestCase):
         seen = [(t, t % day in (43200, 45000)) for t in range(0, rains * day, 1800)]
         looks = [(t, 18 if 39600 <= t % day < 43200 else None) for t in range(0, rains * day, 600)]
         far = [(t, 0, 30 if k else None, k) for t, k in looks]
-        self.assertEqual(wx.radar_rule([(far, seen)]), (0, 15), "the first rule never warned: there is nothing to compare")
+        self.assertEqual(we.radar_rule([(far, seen)]), (0, 15), "the first rule never warned: there is nothing to compare")
         mixed = [(t, d, m, k and (10 if t // day < 10 else 18)) for t, d, m, k in far]
-        self.assertEqual(wx.radar_rule([(mixed[:5 * 144], seen[:5 * 48])]), (0, 15), "too few rains")
-        self.assertEqual(wx.radar_rule([(mixed, seen)])[1], 20, "two rains more are caught from 18 km")
+        self.assertEqual(we.radar_rule([(mixed[:5 * 144], seen[:5 * 48])]), (0, 15), "too few rains")
+        self.assertEqual(we.radar_rule([(mixed, seen)])[1], 20, "two rains more are caught from 18 km")
         self.assertEqual([wx.radar_expected((10, 15), *x) for x in ((40, 9), (0, 0), (None, 2), (20, 16), (45, 40), (8, 1))], [30, 0, None, 31, 35, 5])
 
     def test_hills_are_no_rain(self):
         hill, day = self.grid(70, 70, size=2), wx.DAY
         pictures = [(NOW - n * 3600, hill if n % 3 == 0 else bytes(wx.RADAR_SIDE ** 2)) for n in range(60)]
         shower = [(NOW + n, self.grid(20, 20, size=3)) for n in range(6)]
-        found = wx.ground_echoes(pictures + shower)
+        found = we.ground_echoes(pictures + shower)
         self.assertEqual(found, wx.wet_cells(hill), "the small shower was there on one day only")
-        self.assertEqual(wx.ground_echoes(pictures[:9]), set(), "too little is known yet")
+        self.assertEqual(we.ground_echoes(pictures[:9]), set(), "too little is known yet")
         self.assertEqual(wx.wet_cells(wx.without(found, hill)), set())
         with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.object(wx, "DATA_DIR", folder):
             now = [NOW - 3 * day]
-            radar = wx.Radar([self.LCPH], lambda: now[0], ask_wind=lambda: NO_WIND)
-            for n in range(12):
-                now[0] += 6 * 3600
-                radar.add("PFO", now[0], hill)
-            self.assertEqual(radar.document()["echoes"]["PFO"], sorted(found))
-            self.assertEqual(radar.state["PFO"]["wet_cells"], 0)
-            self.assertIsNone(radar.place("LCPH")["nearest_km"])
-            self.assertEqual(zlib.decompress(base64.b64decode(list(radar.rows("PFO", ".grids.jsonl.gz"))[-1][1])), hill, "the picture is kept as it came")
+            with unittest.mock.patch.object(wx, "TAUGHT", wx.Taught()), contextlib.closing(we.open_db()) as db:
+                radar = wx.Radar([self.LCPH], lambda: now[0], ask_wind=lambda: NO_WIND)
+                for n in range(12):
+                    now[0] += 6 * 3600
+                    we.learn_radar(db, now[0])
+                    radar.add("PFO", now[0], hill)
+                self.assertEqual(radar.document()["echoes"]["PFO"], sorted(found))
+                self.assertEqual(radar.state["PFO"]["wet_cells"], 0)
+                self.assertIsNone(radar.place("LCPH")["nearest_km"])
+            self.assertEqual(zlib.decompress(base64.b64decode(list(we.radar_rows("PFO", now[0], ".grids.jsonl.gz"))[-1][1])), hill, "the picture is kept as it came")
             with open(os.path.join(folder, "radar", "echoes.jsonl"), encoding="utf-8") as f:
                 self.assertEqual([json.loads(line)["radar"] for line in f], ["PFO"])
 
     def test_score(self):
         report = [(i * 1800, False) for i in range(8)] + [(8 * 1800, True), (9 * 1800, True)] + [(i * 1800, False) for i in range(10, 40)]
         looks = [(t, None) for t in range(0, 39 * 1800, 600)]
-        self.assertEqual(wx.radar_score(looks, report)["rains"], 1)
+        self.assertEqual(we.radar_score(looks, report)["rains"], 1)
         early = [(t, 30 if t == 12600 else 40 if t == 12000 else None) for t, _ in looks]
-        s = wx.radar_score(early, report)
+        s = we.radar_score(early, report)
         self.assertEqual((s["warnings"], s["right"], s["caught"], s["minutes_ahead"]), (1, 1, 1, 30), "40 minutes is no warning yet")
         wrong = [(t, 30 if 30000 <= t < 33000 else None) for t, _ in looks]
-        s = wx.radar_score(wrong, report)
+        s = we.radar_score(wrong, report)
         self.assertEqual((s["warnings"], s["right"], s["rains"], s["caught"]), (1, 0, 1, 0), "one warning, however often it is repeated")
-        self.assertIsNone(wx.radar_score([], report))
+        self.assertIsNone(we.radar_score([], report))
 
     def test_broker(self):
         sent = wx.mqtt_packet(0x30, b"x" * 300)

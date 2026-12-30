@@ -7,7 +7,7 @@ Free sources without API keys, each polled on its own schedule:
   air_quality  Open-Meteo air quality API: European AQI, PM10, PM2.5, dust, ozone, NO2;
   metar        the METAR of a nearby airport (aviationweather.gov): what the instruments measure;
   models       the next days by three models: how far they disagree, and what our own forecast is made of;
-  lessons      once a day: what the models promised for the last months against the reports of the airport nearby;
+  lessons      once a day: what the models promised against the reports of the airport nearby, kept for weather_engine.py;
   official     the official forecast of the national weather service through WMO World Weather;
   warnings     official weather warnings from MeteoAlarm (Atom feed of one country).
 Model and station readings share metric names and differ by the `source` label (model / station),
@@ -28,6 +28,7 @@ environment wins.
 """
 import base64
 import bisect
+import contextlib
 import csv
 import io
 import gzip
@@ -35,10 +36,12 @@ import html
 import json
 import math
 import os
+import pathlib
 import random
 import re
 import select
 import socket
+import sqlite3
 import ssl
 import struct
 import sys
@@ -54,7 +57,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
-__version__ = "1.31.0"
+__version__ = "1.32.0"
 
 
 def load_config(path):
@@ -1519,34 +1522,18 @@ def read_ensemble(data, now):
 
 # --- Our own forecast: several models, each without its usual mistake at the station nearby --------
 LEARN_FROM = ("best_match", *COMPARED)  # best_match is the forecast of Open-Meteo itself
-TEAMS = (LEARN_FROM, (*LEARN_FROM, EXTRA[0]), (*LEARN_FROM, *EXTRA))
 LEARN_DAYS = 120  # rain is rare: it needs a long period
 ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 ARCHIVE_HOURLY = ("temperature_2m", "relative_humidity_2m", "precipitation", "weather_code", "cloud_cover", "wind_speed_10m", "wind_gusts_10m")
 LEARN_RADIUS = 20  # km from the place to the thermometer
 RAIN_RADIUS = 30  # km to the airport whose reports of rain are counted: the habits of a model are alike farther than the temperature
-FULL_DAY, FULL_DAY_SYNOP = 20, 7  # hours with a report in a day; many stations report once in three hours
-USUAL_DAYS = 30  # the usual mistake changes with the season
-FIRST_DAYS = 21  # nothing is said before
-CHECKED_DAYS = 30  # and nothing is shown until so many days have been checked
-BETTER = 0.1  # shown only when it is wrong by a tenth (and by 0.1 degrees) less than Open-Meteo
 WET = 1  # mm a day: the model promises rain
-CHANCE_STEPS = (0, 5, 15, 30, 50, 70, 90, 101)  # %: chances alike are counted together
-CHANCE_PERIODS = {"hour": (1, 10), "half": (12, 4), "day": (24, 4)}  # hours; and as many cases more in which the forecast was right as it is
-CHANCE_FIRST = 30  # days
-CHANCE_DRY = 15  # %: when it "rains" more often than that on dry days, the airport counts single snowflakes, which are no weather for people
-CHANCE_BETTER = 0.95  # the counted chance is shown when its error (Brier) has been this much smaller
 AMOUNT_MODELS = 4  # the rain of a day is the mean of so many models at least
 AMOUNT_TRACE = 0.03  # mm: below it one amount is as good as another
 FRESH_HOURS = 6  # what the thermometer has just shown says something about so many hours ahead
-FRESH_PROOF = 3  # and has to have been useful in the first of them
-FRESH_CASES = 100
-FRESH_TRUST = 0.9  # it is learnt from the forecasts of the day before, today's are fresher and less wrong
 FRESH_ODD = 10  # degrees: such a difference is a broken reading
 RAIN_CASES = 10  # days with the same promise
 SNOWY = 1  # cm a day: the model promises snow
-SNOW = re.compile("SN|SG|PL")
-RAIN = re.compile("RA|DZ|SN|TS|SG|PL|GR|GS|UP")
 
 
 def read_kept(name):
@@ -1609,47 +1596,19 @@ def read_past_metar(text):
             for row in csv.DictReader(io.StringIO(text)) if number(row.get("tmpc")) is not None}
 
 
-def days_seen(reports, zone):
-    """local date -> (lowest, highest, was there rain or snow, was there snow); the days with a gap are left out."""
-    days = {}
-    for at, temp, weather in local_reports(reports, zone):
-        days.setdefault(at.date().isoformat(), []).append((at.hour, temp, *(bool(kind.search(re.sub(r"\bVC\w+", "", weather or ""))) for kind in (RAIN, SNOW))))
-    return {d: (min(h[1] for h in x), max(h[1] for h in x), any(h[2] for h in x), any(h[3] for h in x)) for d, x in days.items() if len({h for h, *_ in x}) >= FULL_DAY}
-
-
-def local_reports(reports, zone):
-    zone = ZoneInfo(zone)
-    for when, (temp, weather) in reports.items():
-        yield datetime.strptime(when, "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).astimezone(zone), temp, weather
-
-
-def hours_seen(reports, zone):
-    """local date -> {hour: temperature of the report nearest to it}."""
-    best = {}
-    for at, temp, _ in local_reports(reports, zone):
-        hour = (at + timedelta(minutes=30)).replace(minute=0, second=0)
-        key, off = (hour.date().isoformat(), hour.hour), abs((at - hour).total_seconds())
-        if key not in best or off < best[key][0]:
-            best[key] = off, temp
-    out = {}
-    for (date, hour), (_, temp) in best.items():
-        out.setdefault(date, {})[hour] = temp
-    return out
-
-
 class Past:
     """What was promised for the airports and what they saw. The sources are asked for the whole period once, then for the last days;
     everything is kept in DATA_DIR and never thrown away. The archives of reports get one request at a time."""
 
     def __init__(self, clock=time.time, pause=5):
-        self.clock, self.pause, self.lock, self.memory = clock, pause, threading.Lock(), {}
+        self.clock, self.pause, self.lock = clock, pause, threading.Lock()
 
-    def get(self, station, zone):
-        """(forecasts, reports) of the last LEARN_DAYS: {"hourly": ...} and {UTC time: [temperature, weather]}."""
+    def collect(self, station, zone):
+        """The newest days are added to stations/<id>.json.gz."""
         name = f"stations/{station['id']}.json.gz"
         with self.lock:
             now = self.clock()
-            known = (read_kept(name) if DATA_DIR else self.memory.get(name)) or {"metar": {}, "forecast": {}}
+            known = read_kept(name) or {"metar": {}, "forecast": {}}
             recent = min(max(known[k], default="") for k in known) >= time.strftime("%Y-%m-%d", time.gmtime(now - 5 * DAY))
             last = known["forecast"][max(known["forecast"])] if recent else {}
             whole = "probability" in last and all(f"temperature_2m_previous_day1_{m}" in last for m in EXTRA)  # older versions kept less
@@ -1669,18 +1628,55 @@ class Past:
                 names = [k for k in hourly if k != "time"]
                 fresh = {t: {k: hourly[k][i] for k in names} for i, t in enumerate(hourly.get("time") or [])}
                 known = {"metar": {**known["metar"], **metar}, "forecast": {**known["forecast"], **fresh}}
-                if DATA_DIR:
-                    keep(name, known)
-                else:
-                    self.memory[name] = known
-        since = time.strftime("%Y-%m-%d", time.gmtime(now - LEARN_DAYS * DAY))
-        times = sorted(t for t in known["forecast"] if t >= since)
-        names = dict.fromkeys(k for t in times for k in known["forecast"][t])
-        return ({"hourly": {"time": times, **{k: [known["forecast"][t].get(k) for t in times] for k in names}}},
-                {t: v for t, v in known["metar"].items() if t >= since})
+                keep(name, known)
 
 
 PAST = Past()
+NOTHING_LEARNT = {"station": "", "days": 0, "error": None, "open_meteo": None, "models": None, "hours": None, "fresh": None, "rain": {}, "snow": {}, "chances": {}, "seen": None}
+ENGINE_DB = "engine/engine.db"
+
+
+class Taught:
+    """What weather_engine.py has learnt, read from its database. Without it the forecast is that of Open-Meteo."""
+
+    def __init__(self):
+        self.lock, self.stamp, self.docs = threading.Lock(), None, {}
+
+    def get(self, name):
+        path = os.path.join(DATA_DIR, ENGINE_DB)
+        with self.lock:
+            try:
+                stamp = (path, os.stat(path).st_mtime_ns) if DATA_DIR else None
+            except OSError:
+                stamp = None
+            if stamp != self.stamp:
+                self.stamp, self.docs = stamp, {}
+            if stamp and name not in self.docs:
+                try:
+                    with contextlib.closing(sqlite3.connect(f"{pathlib.Path(path).resolve().as_uri()}?mode=ro", uri=True, timeout=10)) as db:
+                        found = db.execute("SELECT doc FROM taught WHERE name = ?", (name,)).fetchone()
+                    self.docs[name] = json.loads(found[0]) if found else None
+                except (sqlite3.Error, ValueError) as e:  # it is asked again the next time
+                    log(f"engine: {type(e).__name__}: {e}")
+                    return None
+            return self.docs.get(name)
+
+    def lessons(self, place_id):
+        return {**NOTHING_LEARNT, **(self.get(f"place:{place_id}") or {})}
+
+
+TAUGHT = Taught()
+
+
+def engine_metrics():
+    """How long ago the engine has learnt, and how wrong it and the others were; nothing before its first night."""
+    report, m = TAUGHT.get("report"), Metrics()
+    if report:
+        m.add("weather_engine_last_night_timestamp_seconds", report["at"], None, "When weather_engine.py last learnt.")
+        for p in report["places"]:
+            for by in ("open_meteo", "ours", "engine"):
+                m.add("weather_forecast_error_degrees", p[by], {"place": p["place"], "by": by}, "Mean mistake of the temperature by the hour a day ahead, the last five weeks, checked on days not known before.")
+    return m.render()
 
 
 class Years:
@@ -1755,17 +1751,11 @@ RADAR_WIND_LEVEL = 700  # hPa, about 3 km: this wind carries the showers
 RADAR_FASTEST = 110  # km/h
 RADAR_ALIKE = 0.35  # share of the rain that must be found again in the next picture
 RADAR_KEEP_DAYS = 730  # nobody else keeps the pictures of Cyprus: two winters to try another way of reckoning on, about 100 MB a year
-RADAR_LEARN_DAYS = 120  # the rule and the check read only these: all of them would fill the memory
 RADAR_PROMISE = 30  # minutes from the picture: a warning is given when the rain is nearer. With 45 a third of the warnings was right, with 30 a half, and as many rains were caught
 RADAR_END_REACH = 80  # km from the radar: farther the picture is too coarse to tell where a rain ends
 RADAR_END_QUIET = 30  # minutes without rain that make an end: a shorter gap is only a pause
 RADAR_END_CASES, RADAR_END_RIGHT = 20, 0.6  # after so many promises of an end at least this share must have come true, otherwise none is given
 RADAR_RULES = [(early, close) for close in (15, 10, 20) for early in (0, 10, 20)]  # minutes the rain is expected sooner; km: a farther rain is no reason for a warning yet
-RADAR_ECHO_SHARE, RADAR_ECHO_TIMES, RADAR_ECHO_DAYS = 0.05, 5, 2  # a cell is a hill when it is "wet" in so many of the pictures without rain, on several days
-RADAR_ECHO_LEARN_DAYS = 30
-RADAR_RAINS = 10  # and as many warnings: before that the first rule is kept
-RADAR_LEARN_SECONDS = 6 * 3600
-RADAR_GRACE = 30  # minutes: the airport reports only twice an hour
 
 
 class Hdf5:
@@ -1958,18 +1948,6 @@ def wet_cells(grid):
     return {divmod(i, RADAR_SIDE) for i, v in enumerate(grid) if v >= RADAR_WET}
 
 
-def ground_echoes(pictures):
-    """Cells of hills and masts: they answer the radar also when there is no rain around. pictures: [(time, grid)]."""
-    found, quiet = {}, 0
-    for at, grid in pictures:
-        wet = wet_cells(grid)
-        if len(wet) < RADAR_FEW:
-            quiet += 1
-            for cell in wet:
-                found.setdefault(cell, []).append(at // DAY)
-    return {cell for cell, days in found.items() if len(days) >= max(RADAR_ECHO_TIMES, RADAR_ECHO_SHARE * quiet) and len(set(days)) >= RADAR_ECHO_DAYS}
-
-
 def without(cells, grid):
     out = bytearray(grid)
     for row, col in cells:
@@ -2040,25 +2018,6 @@ def rain_end(grid, motion, where):
         if dry > RADAR_END_QUIET:
             return minutes - RADAR_END_QUIET
     return None
-
-
-def ends_score(rows):
-    """How often a promised end came true, by the later pictures: {"said", "right"}. A place counts once in two hours."""
-    waiting, last, said, right = [], {}, 0, 0
-    for at, _, points, *_ in rows:
-        for task in waiting:
-            when, point, seen = task
-            if point in points and 27 * 60 <= at - when <= 50 * 60:
-                seen.append(points[point][1] == 0)
-        for when, _, seen in [t for t in waiting if at - t[0] > 50 * 60]:
-            if len(seen) > 1:
-                said, right = said + 1, right + (not any(seen))
-        waiting = [t for t in waiting if at - t[0] <= 50 * 60]
-        for point, found in points.items():
-            if len(found) > 3 and found[3] and at - last.get(point, -math.inf) >= 7200:
-                last[point] = at
-                waiting.append((at, point, []))
-    return {"said": said, "right": right}
 
 
 def rain_arrival(grid, motion, where):
@@ -2144,8 +2103,7 @@ class Radar:
         self.clock, self.open_file, self.lock, self.samples = clock, open_file, threading.Lock(), None
         self.last, self.frames, self.state, self.errors = {}, {r: [] for r in RADARS}, {}, {r: 0 for r in RADARS}
         self.ask_wind, self.wind, self.wind_at = ask_wind, [], -math.inf
-        self.rule, self.learnt_at, self.ends = RADAR_RULES[0], -math.inf, {"said": 0, "right": 0}
-        self.echoes, self.echoes_at = {r: set() for r in RADARS}, -math.inf
+        self.taught()
         self.waiting = {}  # name of a file -> [when to ask, attempts made]
         self.points, self.spare, self.others = {r: {} for r in RADARS}, {r: {} for r in RADARS}, {}
         for p in points:
@@ -2190,21 +2148,8 @@ class Radar:
             task[0] = math.inf  # done; remembered, as it is announced again and again
         self.waiting = dict(list(self.waiting.items())[-50:])
 
-    def learn_echoes(self):
-        """Every six hours, from the kept pictures; every new map goes to radar/echoes.jsonl, for whoever learns from the raw pictures later."""
-        if not DATA_DIR or self.clock() - self.echoes_at < RADAR_LEARN_SECONDS:
-            return
-        self.echoes_at = self.clock()
-        for radar in RADARS:
-            found = ground_echoes((at, zlib.decompress(base64.b64decode(grid))) for at, grid in self.rows(radar, ".grids.jsonl.gz", RADAR_ECHO_LEARN_DAYS))
-            if found != self.echoes[radar]:
-                self.echoes[radar] = found
-                os.makedirs(os.path.join(DATA_DIR, "radar"), exist_ok=True)
-                with open(os.path.join(DATA_DIR, "radar", "echoes.jsonl"), "a", encoding="utf-8") as f:
-                    f.write(json.dumps({"time": int(self.echoes_at), "radar": radar, "cells": sorted(found)}, separators=(",", ":")) + "\n")
-
     def add(self, radar, at, raw):
-        self.learn_echoes()
+        self.taught()
         grid = without(self.echoes[radar], raw)
         kept = [f for f in self.frames[radar] if at - f[0] <= 2400]
         older = [f for f in kept if at - f[0] >= 480]
@@ -2226,7 +2171,6 @@ class Radar:
             with gzip.open(day + ending, "at", encoding="utf-8") as f:
                 f.write(json.dumps(row, separators=(",", ":")) + "\n")
         self.forget(radar)
-        self.learn()
 
     def wind_aloft(self, at):
         """(km/h to the east, km/h to the north) of the hour, None when it is not known."""
@@ -2247,44 +2191,16 @@ class Radar:
             if re.match(r"\d{4}-\d\d-\d\d\.", name) and name[:10] < first:
                 os.remove(os.path.join(folder, name))
 
-    def rows(self, radar, ending=".points.jsonl.gz", days=RADAR_LEARN_DAYS):
-        """What was expected (or the pictures) in the last days, oldest first; a broken line ends its day."""
-        folder, first = os.path.join(DATA_DIR, "radar", radar), time.strftime("%Y-%m-%d", time.gmtime(self.clock() - days * DAY))
-        for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
-            if name.endswith(ending) and name[:10] >= first:
-                try:
-                    with gzip.open(os.path.join(folder, name), "rt", encoding="utf-8") as f:
-                        yield from map(json.loads, f)
-                except (OSError, EOFError, ValueError, zlib.error) as e:
-                    log(f"radar: {name}: {type(e).__name__}: {e}")
-
-    def check(self):
-        """How the expectations over the airports came true, from their own reports."""
-        out = {}
-        for point, expected, seen in self.cases():
-            out[point] = {name: radar_score([(at, radar_expected(rule, m, k)) for at, _, m, k in expected], seen) for name, rule in (("moving_here", (0, math.inf)), ("and_close", RADAR_RULES[0]))}
-        return out
-
-    def cases(self):
-        """[(what was expected, what was seen)] of the airports."""
-        for radar in RADARS:
-            rows = list(self.rows(radar))
-            for point in self.points[radar]:
-                kept = read_kept(f"stations/{point}.json.gz")
-                if kept and rows:
-                    yield (point, [(at, *points[point][:3]) for at, _, points, *_ in rows if point in points],
-                           [(int(datetime.strptime(t, "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).timestamp()), rained(w or "")) for t, (_, w) in sorted(kept["metar"].items())])
-
-    def learn(self):
-        """Every six hours the rule that has caught the most rains is chosen anew."""
-        if self.clock() - self.learnt_at >= RADAR_LEARN_SECONDS:
-            self.learnt_at = self.clock()
-            self.rule = radar_rule([c[1:] for c in self.cases()])
-            found = [ends_score(self.rows(radar)) for radar in RADARS]
-            self.ends = {k: sum(s[k] for s in found) for k in ("said", "right")}
+    def taught(self):
+        """What the engine has learnt from the kept expectations and pictures."""
+        found = TAUGHT.get("radar") or {}
+        self.rule, self.ends = tuple(found.get("rule") or RADAR_RULES[0]), found.get("ends") or {"said": 0, "right": 0}
+        self.echoes = {r: {tuple(c) for c in (found.get("echoes") or {}).get(r, ())} for r in RADARS}
+        return found
 
     def place(self, place_id):
         """What the radar sees around a place, None = nothing is known about it."""
+        self.taught()
         with self.lock:
             found = [{"time": s["time"], **s["points"][place_id]} for s in self.state.values() if place_id in s["points"]]
             found += [self.others[place_id]] if place_id in self.others else []
@@ -2293,9 +2209,10 @@ class Radar:
         return p and {**p, "minutes": radar_expected(self.rule, p["minutes"], p["nearest_km"]), "ends_in": p["ends_in"] if proven else None}
 
     def document(self):
+        check = self.taught().get("check") or {}
         with self.lock:
             state = dict(self.state)
-        return {"radars": state, "check": self.check(), "ends": self.ends, "promise_minutes": RADAR_PROMISE, "rule": {"minutes_sooner": self.rule[0], "close_km": self.rule[1]}, "echoes": {r: sorted(cells) for r, cells in self.echoes.items()}}
+        return {"radars": state, "check": check, "ends": self.ends, "promise_minutes": RADAR_PROMISE, "rule": {"minutes_sooner": self.rule[0], "close_km": self.rule[1]}, "echoes": {r: sorted(cells) for r, cells in self.echoes.items()}}
 
     def metrics(self):
         m = Metrics()
@@ -2319,10 +2236,6 @@ class Radar:
             time.sleep(60)
 
 
-def rained(weather):
-    return bool(RAIN.search(re.sub(r"\bVC\w+", "", weather)))
-
-
 def radar_expected(rule, minutes, nearest_km):
     """Minutes until the rain by the rule (sooner, close). Rain that comes from farther than `close` km is later than any warning: on its way half of it goes out or passes by."""
     early, close = rule
@@ -2330,54 +2243,6 @@ def radar_expected(rule, minutes, nearest_km):
         return minutes
     minutes = max(5, minutes - early)
     return minutes if nearest_km is None or nearest_km <= close else max(minutes, RADAR_PROMISE + 1)
-
-
-def radar_rule(cases):
-    """The best of RADAR_RULES for the airports together. To miss a rain is worse than to warn in vain, but at least every second warning
-    has to be right (or as many as by the first rule, when that was worse)."""
-    def total(rule):
-        found = [s for expected, seen in cases if (s := radar_score([(at, radar_expected(rule, m, k)) for at, _, m, k in expected], seen))]
-        return {k: sum(s[k] for s in found) for k in ("warnings", "right", "rains", "caught")}
-    first = total(RADAR_RULES[0])
-    if first["rains"] < RADAR_RAINS or first["warnings"] < RADAR_RAINS:
-        return RADAR_RULES[0]
-    share = lambda t: t["right"] / t["warnings"]  # noqa: E731
-    least = min(0.5, share(first))
-    found = {r: total(r) for r in RADAR_RULES}
-    return max((r for r, t in found.items() if t["warnings"] and share(t) >= least), key=lambda r: (found[r]["caught"], share(found[r])))
-
-
-def radar_score(expected, seen):
-    """expected: [(time, minutes)], seen: [(time, rain)] of the airport, both in order. A warning is right when the airport
-    reports rain before the promised time plus RADAR_GRACE; after a warning the next one counts two hours later. A rain is a report with
-    it after an hour without; only the time the radar was watched counts."""
-    grace, warnings, right = RADAR_GRACE * 60, [], 0
-    if not expected or not seen:
-        return None
-    until, times = seen[-1][0], [t for t, _ in seen]
-    for at, minutes in expected:
-        if not minutes or minutes > RADAR_PROMISE or warnings and at - warnings[-1][0] < 7200:
-            continue
-        end = at + minutes * 60 + grace
-        i = bisect.bisect_right(times, at)
-        if end > until or i == 0 or seen[i - 1][1]:  # not known yet, or it rains already
-            continue
-        warnings.append((at, minutes))
-        right += any(rain for t, rain in seen[i:] if t <= end)
-    looked, rains, caught, ahead = [t for t, _ in expected], 0, 0, []
-    for i, (t, rain) in enumerate(seen):
-        if not rain or any(r for s, r in seen[max(0, i - 6):i] if t - s <= 3700):
-            continue
-        k = bisect.bisect_left(looked, t)
-        if not k or t - looked[k - 1] > 2700:
-            continue
-        rains += 1
-        first = [at for at, minutes in warnings if t - (RADAR_PROMISE + RADAR_GRACE) * 60 <= at < t]
-        if first:
-            caught += 1
-            ahead.append((t - first[0]) / 60)
-    return {"warnings": len(warnings), "right": right, "rains": rains, "caught": caught,
-            "minutes_ahead": round(sum(ahead) / len(ahead)) if ahead else None, "since": expected[0][0]}
 
 
 def archive_url(place, year):
@@ -2390,131 +2255,7 @@ def average(values):
     return sum(values) / len(values)
 
 
-def lessons(forecasts, seen, station="", hours=None, sparse=False):
-    """{station, days, error, open_meteo, models: {model: [[usual mistake, weight] of the lowest, of the highest]}, hours, rain: {models that promised it: [came, days]}, snow: the same}.
-    `models` is None unless our forecast has been closer than Open-Meteo: every day is checked by what was known before it.
-    `seen`: days_seen; `hours`: hours_seen; `sparse`: the station reports once in three hours, both sides are taken at its hours."""
-    hourly, promised, snow = forecasts.get("hourly") or {}, {}, {}
-    for model in (*LEARN_FROM, *EXTRA):
-        for i, when in enumerate(hourly.get("time") or []):
-            temp, rain = (column(hourly, f"{k}_previous_day1_{model}", i) for k in ("temperature_2m", "precipitation"))
-            if temp is not None:
-                promised.setdefault(when[:10], {}).setdefault(model, {})[int(when[11:13])] = temp, rain or 0
-            fell = column(hourly, f"snowfall_previous_day1_{model}", i)
-            if fell is not None:
-                snow.setdefault(when[:10], {}).setdefault(model, []).append(fell)
-    if sparse:
-        seen = {d: (min(h.values()), max(h.values()), None, None) for d, h in (hours or {}).items() if len(h) >= FULL_DAY_SYNOP}
-    days = [d for d in sorted(promised) if d in seen and all(len(promised[d].get(m, ())) >= 23 for m in LEARN_FROM)]
-    out = {"station": station, "days": max(0, len(days) - FIRST_DAYS), "error": None, "open_meteo": None, "models": None, "hours": None, "fresh": None, "rain": {}, "snow": {}}
-    for d in days if not sparse else ():
-        n = str(sum(sum(r for _, r in promised[d][m].values()) >= WET for m in LEARN_FROM))
-        came, all_days = out["rain"].get(n, [0, 0])
-        out["rain"][n] = [came + seen[d][2], all_days + 1]
-        if all(len(snow.get(d, {}).get(m, ())) >= 23 for m in LEARN_FROM):
-            n = str(sum(sum(snow[d][m]) >= SNOWY for m in LEARN_FROM))
-            came, all_days = out["snow"].get(n, [0, 0])
-            out["snow"][n] = [came + seen[d][3], all_days + 1]
-    if out["days"] < CHECKED_DAYS:
-        return out
-
-    def edges(team):
-        """(our mistakes, those of Open-Meteo, what is learnt) for the lowest and the highest of the day."""
-        ours, theirs, learnt = [], [], {m: [] for m in team}
-        for edge, pick in ((0, min), (1, max)):
-            miss = {m: [pick(t for h, (t, _) in promised[d][m].items() if not sparse or h in hours[d]) - seen[d][edge] for d in days] for m in team}
-
-            def usual(end):
-                found = {}
-                for m, v in miss.items():
-                    last = v[max(0, end - USUAL_DAYS):end]
-                    bias = average(last)
-                    found[m] = [round(bias, 2), weight(x - bias for x in last)]
-                return found
-            for i in range(FIRST_DAYS, len(days)):
-                known = usual(i)
-                ours.append(abs(sum(w * (miss[m][i] - b) for m, (b, w) in known.items()) / sum(w for _, w in known.values())))
-                theirs.append(abs(miss["best_match"][i]))
-            for m, v in usual(len(days)).items():
-                learnt[m].append(v)
-        return average(ours), average(theirs), learnt
-    teams = [t for t in TEAMS if all(len(promised[d].get(m, ())) >= 23 for d in days for m in t)]
-    (ours, theirs, learnt), team = min(((edges(t), t) for t in teams), key=lambda x: x[0][0])
-    out.update(error=round(ours, 2), open_meteo=round(theirs, 2))
-    by_hour, out["fresh"] = hour_lessons(promised, hours or {}, days, team)
-    if theirs - ours >= BETTER * max(1, theirs):
-        out["models"], out["hours"] = learnt, by_hour
-    return out
-
-
-def weight(misses):
-    """The less a model is wrong, the more it is listened to."""
-    return round(1 / max(average([abs(x) for x in misses]), 0.2) ** 2, 3)
-
-
-HOUR_CASES = 15  # so many cases with the mistake of the whole day are added to those of the hour
-
-
-def usual_hours(days):
-    """[{hour: mistake}] of one model -> ([usual mistake of each of 24 hours], weight). The hours beside count too: some stations report once in three hours."""
-    whole = average([x for d in days for x in d.values()])
-    bias = []
-    for hour in range(24):
-        found = [d[h] for d in days for h in ((hour - 1) % 24, hour, (hour + 1) % 24) if h in d]
-        bias.append(round((sum(found) + HOUR_CASES * whole) / (len(found) + HOUR_CASES), 2))
-    return bias, weight(x - bias[h] for d in days for h, x in d.items())
-
-
-def hour_lessons(promised, hours, days, team):
-    """({error, open_meteo, models: {model: [[24 usual mistakes], weight]}} of the temperature by the hour, None when it has not been closer;
-    {own, model: fresh_weights} of our forecast and of Open-Meteo)."""
-    miss = {m: [{h: promised[d][m][h][0] - t for h, t in hours.get(d, {}).items() if h in promised[d][m]} for d in days] for m in team}
-    kept = [i for i in range(len(days)) if miss["best_match"][i] and all(miss[m][i].keys() == miss["best_match"][i].keys() for m in team)]
-    ours, theirs = {}, {}
-    for n in range(FIRST_DAYS, len(kept)):
-        midnight = datetime.fromisoformat(days[kept[n]]).toordinal() * 24
-        known = {m: usual_hours([miss[m][i] for i in kept[max(0, n - USUAL_DAYS):n]]) for m in team}
-        for h, x in miss["best_match"][kept[n]].items():
-            ours[midnight + h] = sum(w * (miss[m][kept[n]][h] - b[h]) for m, (b, w) in known.items()) / sum(w for _, w in known.values())
-            theirs[midnight + h] = x
-    if len(kept) < FIRST_DAYS + CHECKED_DAYS:
-        return None, None
-    fresh = {"own": fresh_weights(ours), "model": fresh_weights(theirs)}
-    our, their = (average([abs(x) for x in v.values()]) for v in (ours, theirs))
-    if their - our < BETTER * max(1, their):
-        return None, fresh
-    return {"error": round(our, 2), "open_meteo": round(their, 2),
-            "models": {m: usual_hours([miss[m][i] for i in kept[-USUAL_DAYS:]]) for m in team}}, fresh
-
-
 # --- The next hours: a forecast that is wrong now is wrong the same way for a while -----------------------------
-def fresh_weights(misses):
-    """{hour: mistake} -> which part of the mistake of now is still there in 1..FRESH_HOURS hours; None unless taking it off has helped.
-    Learnt on the older half, checked on the newer one."""
-    times = sorted(misses)
-    if not times:
-        return None
-    middle = times[len(times) // 2]
-
-    def part(pairs):
-        return max(0.0, min(1.0, sum(x * y for x, y in pairs) / (sum(x * x for x, _ in pairs) or 1)))
-    found, before, after = {0: 1.0}, [], []
-    for ahead in range(1, FRESH_HOURS + 1):
-        pairs = [(t, misses[t], misses[t + ahead]) for t in times if t + ahead in misses]
-        old, new = [p[1:] for p in pairs if p[0] < middle], [p[1:] for p in pairs if p[0] >= middle]
-        if len(old) < FRESH_CASES or len(new) < FRESH_CASES:
-            continue  # a station may report once in three hours
-        found[ahead] = min(FRESH_TRUST * part([p[1:] for p in pairs]), *found.values())
-        if ahead <= FRESH_PROOF:
-            w = FRESH_TRUST * part(old)
-            before += [abs(y) for _, y in new]
-            after += [abs(y - w * x) for x, y in new]
-    if not before or average(after) > (1 - BETTER) * average(before):
-        return None
-    known = sorted(found.items())
-    return [round(along(known, ahead), 2) for ahead in range(1, FRESH_HOURS + 1)]
-
-
 def along(points, x):
     """The value at x between the points along a straight line, at the ends that of the end."""
     if x <= points[0][0]:
@@ -2541,36 +2282,6 @@ def fresh_hours(fresh, stations):
 
 
 # --- The chance of rain as it has been: "90 %" of a model is not ninety cases of a hundred ----------------------
-def chance_table(cases, more):
-    """[(chance of the model, did it rain)] -> [[chance of the model, how often it rained, %]], never falling."""
-    out, top = [], 0
-    for low, high in zip(CHANCE_STEPS, CHANCE_STEPS[1:]):
-        found = [(p, y) for p, y in cases if low <= p < high]
-        if found:
-            mean = average([p for p, _ in found])
-            top = max(top, 100 * (sum(y for _, y in found) + more * mean / 100) / (len(found) + more))
-            out.append([round(mean, 1), round(top, 1)])
-    return out
-
-
-def amount_curve(cases):
-    """[(mm a day, did it rain)] -> (a, b) of the chance 1 / (1 + exp(-(a + b * ln(mm)))): a smooth curve needs fewer days than steps do.
-    None when it never or always rained, or when more rain promised does not mean rain more often."""
-    if len({bool(y) for _, y in cases}) < 2:
-        return None
-    a = b = 0.0
-    points = [(math.log(mm + AMOUNT_TRACE), y) for mm, y in cases]
-    for _ in range(25):  # Newton; the small pull of b to zero keeps it finite when the models were never wrong
-        ga, gb, aa, ab, bb = 0.0, -0.5 * b, 1e-6, 0.0, 0.5
-        for x, y in points:
-            p = logistic(a + b * x)
-            w = p * (1 - p)
-            ga, gb, aa, ab, bb = ga + y - p, gb + (y - p) * x, aa + w, ab + w * x, bb + w * x * x
-        det = aa * bb - ab * ab
-        a, b = a + (bb * ga - ab * gb) / det, b + (aa * gb - ab * ga) / det
-    return (round(a, 3), round(b, 3)) if b > 0 else None
-
-
 def logistic(x):
     return 1 / (1 + math.exp(-max(-30.0, min(30.0, x))))
 
@@ -2589,55 +2300,6 @@ def mean_amount(amounts):
 def chance_of(table, chance):
     """The counted chance, %, between the steps along a straight line."""
     return None if chance is None or not table else round(along(table, chance))
-
-
-def chance_lessons(hourly, reports, zone):
-    """{hour, half, day: table}: for an hour, for half a day and for a day; None where counting has not been better than the model itself.
-    amount: the curve of the day by the rain of all the models, None where it has not been better still."""
-    said, seen, amounts = {}, {}, {}
-    for i, when in enumerate(hourly.get("time") or []):
-        for m in (*LEARN_FROM, *EXTRA):
-            mm = column(hourly, f"precipitation_previous_day1_{m}", i)
-            if mm is not None:
-                amounts.setdefault(when[:10], {}).setdefault(m, []).append(mm)
-    amounts = {d: mean_amount([sum(v) for v in x.values() if len(v) >= 23]) for d, x in amounts.items()}
-    for when, p in zip(hourly.get("time") or [], hourly.get("probability") or []):
-        if p is not None:  # stamped with the end of its hour
-            at = datetime.strptime(when, "%Y-%m-%dT%H:%M") - timedelta(hours=1)
-            said[at.date().isoformat(), at.hour] = p
-    for at, _, weather in local_reports(reports, zone):
-        key = at.date().isoformat(), at.hour
-        seen[key] = seen.get(key, False) or rained(weather or "")
-    out = {}
-    for name, (length, more) in CHANCE_PERIODS.items():
-        parts = {}
-        for key in sorted(said.keys() & seen.keys()):
-            parts.setdefault((key[0], key[1] // length), []).append(key)
-        cases = [(part[0], max(said[k] for k in keys), any(seen[k] for k in keys)) for part, keys in parts.items() if len(keys) >= length * FULL_DAY / 24]
-        dates = sorted({d for d, *_ in cases})
-        raw, counted, table, together, curve = [], [], [], [], None
-        rained_on = [(d, amounts[d], y) for d, _, y in cases if name == "day" and amounts.get(d) is not None]
-        for i, date in enumerate(dates[CHANCE_FIRST:]):
-            if i % 7 == 0:
-                table = chance_table([(p, y) for d, p, y in cases if d < date], more)
-                past = [(mm, y) for d, mm, y in rained_on if d < date]
-                curve = amount_curve(past) if len(past) >= CHANCE_FIRST else None
-            for _, p, y in (c for c in cases if c[0] == date):
-                raw.append((p / 100 - y) ** 2)
-                counted.append((chance_of(table, p) / 100 - y) ** 2)
-                if curve and amounts.get(date) is not None:
-                    together.append((chance_by_amount(curve, amounts[date]) / 100 - y) ** 2)
-        whole = chance_table([c[1:] for c in cases], more)
-        proven = len(dates) >= CHANCE_FIRST + CHECKED_DAYS and sum(counted) < CHANCE_BETTER * sum(raw)
-        out[name] = whole if proven and whole[0][1] <= CHANCE_DRY else None
-        if name == "day":
-            out["amount"] = None
-            if len(dates) >= CHANCE_FIRST + CHECKED_DAYS and len(together) == len(raw):
-                shown = sum(counted) if out["day"] else sum(raw)  # what people would see otherwise
-                curve = amount_curve([c[1:] for c in rained_on])
-                if curve and sum(together) < CHANCE_BETTER * shown and chance_by_amount(curve, 0) <= CHANCE_DRY:
-                    out["amount"] = curve
-    return out
 
 
 def rain_chances(tables, hourly, daily, models=None, offset=0):
@@ -2663,6 +2325,17 @@ def local_date_of(when, offset):
 CHANCE_DAYS = 4  # a promise for a later day comes true less often than the counted ones
 
 
+ENGINE_MOST = 3  # degrees: a larger correction is a mistake of the engine itself
+
+
+def engine_correction(engine, each, ours, hour):
+    """What weather_engine.py adds to our forecast of an hour. each: the models without their usual mistakes, None = it says nothing. The features are those of Pupil.features."""
+    middle = average([t for t in each if t is not None])
+    each = [middle if t is None else t for t in each]
+    features = [*(t - ours for t in each), math.sqrt(average([(t - middle) ** 2 for t in each])), 0.0 if engine["level"] is None else ours - engine["level"]]
+    return max(-ENGINE_MOST, min(ENGINE_MOST, engine["base"][hour] + sum(w * f for w, f in zip(engine["weights"], features))))
+
+
 def own_hours(learnt, models, hourly, offset):
     """[{time, temperature}] of our forecast by the hour; empty when it is not better there."""
     if not learnt:
@@ -2672,9 +2345,13 @@ def own_hours(learnt, models, hourly, offset):
     for row in hourly:
         i, hour = at.get(row["time"]), int((row["time"] + offset) // 3600 % 24)
         said = {"best_match": row["temperature"], **{m: None if i is None else column(models, f"temperature_2m_{m}", i) for m in (*COMPARED, *EXTRA)}}
-        found = [(said[m] - bias[hour], w) for m, (bias, w) in learnt["models"].items() if said.get(m) is not None]
+        engine = learnt.get("engine")
+        found = [(said[m] - bias[hour], w) for m, (bias, w) in (engine or learnt)["models"].items() if said.get(m) is not None]
         if len(found) >= 3:
-            out.append({"time": row["time"], "temperature": round(sum(v * w for v, w in found) / sum(w for _, w in found), 1)})
+            ours = sum(v * w for v, w in found) / sum(w for _, w in found)
+            if engine:
+                ours += engine_correction(engine, [None if said.get(m) is None else said[m] - bias[hour] for m, (bias, _) in engine["models"].items()], ours, hour)
+            out.append({"time": row["time"], "temperature": round(ours, 1)})
     return out
 
 
@@ -2715,26 +2392,13 @@ def fresh_basis(learnt, models, past, out, offset):
     return {"fresh": {"station": learnt["station"], "weights": weights, "hours": own_hours(learnt["hours"], models.get("hourly") or {}, rows, offset) if ours else rows}}
 
 
-def fetch_lessons(place, stations, airport):
-    """stations: whose temperature teaches - the next one only when the one before has no full days (an airport closed at night); airport: whose rain, or None."""
-    zone, out, read = place["timezone"], {**lessons({}, {}), "chances": {}, "seen": None}, {}
-
-    def learn(s):
-        if s["id"] not in read:
-            forecasts, reports = PAST.get(s, zone)
-            sparse = str(s["id"]).isdigit()
-            seen = {} if sparse else days_seen(reports, zone)
-            read[s["id"]] = lessons(forecasts, seen, s["id"], hours_seen(reports, zone), sparse), None if sparse else seen, forecasts, reports
-        return read[s["id"]]
-    if airport:
-        found, _, forecasts, reports = learn(airport)
-        out.update(rain=found["rain"], snow=found["snow"], chances=chance_lessons(forecasts["hourly"], reports, zone))
-    for s in stations:
-        found, seen, *_ = learn(s)
-        out.update({k: found[k] for k in ("station", "days", "error", "open_meteo", "models", "hours", "fresh")}, seen=seen)
-        if found["days"]:
-            break
-    return out
+def collect_past(place, stations, airport):
+    """Keeps in DATA_DIR what was promised for the stations and what they saw; the engine learns from it. The second thermometer is asked only
+    when the first has no full days (an airport closed at night)."""
+    known = TAUGHT.lessons(place["id"])
+    for s in {s["id"]: s for s in ([airport] if airport else []) + (stations if not known["days"] else [x for x in stations if x["id"] == known["station"]] or stations)}.values():
+        PAST.collect(s, place["timezone"])
+    return True
 
 
 def marine_url(place=HOME):
@@ -2798,8 +2462,8 @@ def sources(place=HOME, warnings=True):
            "models": (lambda: json.loads(http_get(models_url(place))), no_metrics),
            "ensemble": (lambda: json.loads(http_get(ensemble_url(place))), no_metrics)}
     stations, airport = thermometers(place), nearest(place, RAIN_RADIUS, False)
-    if stations or airport:
-        out["lessons"] = (lambda: fetch_lessons(place, stations, airport), no_metrics)
+    if DATA_DIR and (stations or airport):
+        out["lessons"] = (lambda: collect_past(place, stations, airport), no_metrics)
     if AIR_QUALITY:
         out["air_quality"] = (lambda: json.loads(http_get(air_quality_url(place))), build_air_quality)
         if in_europe(place):  # elsewhere air_quality is the global model itself
@@ -2993,16 +2657,17 @@ class Poller:
         if country_of(self.place["id"]):
             out["flat"] = None  # checked in Cyprus only, elsewhere the houses are heated
         parts = {name: data for name, data, _, _ in snapshot if data is not None}
-        if "lessons" in parts and "models" in parts:
+        learnt = TAUGHT.lessons(self.place["id"])
+        if "models" in parts:
             try:
-                out.update(own_forecast(parts["lessons"], parts["models"], out["daily"], out["hourly"], offset))
+                out.update(own_forecast(learnt, parts["models"], out["daily"], out["hourly"], offset))
             except Exception as e:
                 log(f"own forecast: {type(e).__name__}: {e}")
             try:
-                out.update(fresh_basis(parts["lessons"], parts["models"], (parts.get("forecast") or {}).get("past_hourly"), out, offset))
+                out.update(fresh_basis(learnt, parts["models"], (parts.get("forecast") or {}).get("past_hourly"), out, offset))
             except Exception as e:
                 log(f"next hours: {type(e).__name__}: {e}")
-        rain_chances((parts.get("lessons") or {}).get("chances") or {}, out["hourly"], out["daily"], (parts.get("models") or {}).get("daily"), offset)
+        rain_chances(learnt["chances"], out["hourly"], out["daily"], (parts.get("models") or {}).get("daily"), offset)
         cur = out["current"]
         if not cur or cur["temperature"] is None:
             return None
@@ -3240,10 +2905,8 @@ class Places:
 
     def days_seen(self, place_id):
         """{station, days: {date: [lowest, highest, rain or snow, snow]}} of the airport nearby; None = no airport or not read yet."""
-        poller = self.pollers.get(place_id, self.main)
-        with poller.lock:
-            found = next((s.data for s in poller.sources if s.name == "lessons"), None)
-        return {"station": found["station"], "days": found["seen"]} if found and found["seen"] is not None else None
+        found = TAUGHT.lessons(self.pollers.get(place_id, self.main).place["id"])
+        return {"station": found["station"], "days": found["seen"]} if found["seen"] is not None else None
 
     def history(self, place_id=""):
         """The last days of a place by the hour, or None when the source does not answer."""
@@ -3269,7 +2932,7 @@ def make_handler(poller, places=None, radar=None):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path.startswith("/metrics"):
-                self._send(200, poller.metrics()[0] + places.silence() + (radar.metrics() if radar else "") + HOSTS.metrics(), "text/plain; version=0.0.4; charset=utf-8")
+                self._send(200, poller.metrics()[0] + places.silence() + (radar.metrics() if radar else "") + engine_metrics() + HOSTS.metrics(), "text/plain; version=0.0.4; charset=utf-8")
             elif self.path.split("?")[0] in ("/api/weather", "/api/history"):
                 query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
                 place_id = (query.get("place") or [""])[0]
@@ -3295,6 +2958,9 @@ def make_handler(poller, places=None, radar=None):
                 body = None if radar is None else radar.place(place_id) if place_id else radar.document()
                 self._send(404 if body is None else 200, json.dumps(body or {"error": "no radar here"}, separators=(",", ":")),
                            "application/json; charset=utf-8")
+            elif self.path.split("?")[0] == "/api/engine":
+                body = TAUGHT.get("report")
+                self._send(404 if body is None else 200, json.dumps(body or {"error": "nothing is learnt yet"}, separators=(",", ":")), "application/json; charset=utf-8")
             elif self.path.split("?")[0] == "/api/gauges":
                 body = places.gauges.document() if places.gauges else {"error": "the stations are not collected"}
                 self._send(200 if places.gauges else 404, json.dumps(body, separators=(",", ":")), "application/json; charset=utf-8")

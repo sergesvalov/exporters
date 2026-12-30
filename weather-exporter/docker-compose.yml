@@ -19,3 +19,27 @@ services:
       - METEOALARM_COUNTRY=${METEOALARM_COUNTRY:-cyprus}
       - METEOALARM_AREAS=${METEOALARM_AREAS:-}
       - AIR_QUALITY=${AIR_QUALITY:-on}
+      - DATA_DIR=/data
+    volumes:
+      - data:/data
+  # Learns from what the exporter keeps in DATA_DIR. It needs no network; without it the forecast is that of Open-Meteo.
+  weather-engine:
+    image: ${IMAGE:-weather-exporter}
+    container_name: weather-engine
+    restart: unless-stopped
+    network_mode: none
+    mem_limit: 512m
+    cpus: 1
+    command: ["python", "weather_engine.py"]
+    healthcheck:
+      disable: true
+    environment:
+      - LOCATION_NAME=${LOCATION_NAME:-Paphos}
+      - LATITUDE=${LATITUDE:-34.7754}
+      - LONGITUDE=${LONGITUDE:-32.4245}
+      - TIMEZONE=${TIMEZONE:-Asia/Nicosia}
+      - DATA_DIR=/data
+    volumes:
+      - data:/data
+volumes:
+  data:

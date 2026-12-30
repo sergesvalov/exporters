@@ -6,7 +6,7 @@ sources that need no API key or account:
 | Source | What | Default poll |
 |--------|------|--------------|
 | `forecast`: [Open-Meteo](https://open-meteo.com) forecast API | Current conditions (model data, 15-minute steps), the next 48 hours, the next 7 days, sunrise and sunset | 15 min |
-| `lessons`: Open-Meteo previous runs API, the METAR archive of Iowa State University and SYNOP from ogimet.com | How wrong the forecasts for tomorrow were over 120 days: `own`, `chance`, `rain_check` and `snow_check` | 24 h |
+| `lessons`: Open-Meteo previous runs API, the METAR archive of Iowa State University and SYNOP from ogimet.com | What was forecast for tomorrow and what came, over 120 days, for the [engine](#engine): `own`, `chance`, `rain_check` and `snow_check` | 24 h |
 | `air_quality`: Open-Meteo air quality API | European AQI, PM10, PM2.5, Saharan dust, ozone, NO2 | 1 h |
 | `metar`: METAR of a nearby airport ([aviationweather.gov](https://aviationweather.gov/data/api/)) | What the instruments measure: temperature, dew point, wind, pressure, visibility, clouds | 10 min |
 | `official`: [WMO World Weather](https://worldweather.wmo.int) | The official forecast of the national weather service (for Cyprus: the Department of Meteorology) | 1 h |
@@ -67,7 +67,7 @@ All settings are environment variables. They can also come from a JSON file name
 | `METEOALARM_COUNTRY` | `cyprus` | Country feed of MeteoAlarm (`feeds.meteoalarm.org/feeds/meteoalarm-legacy-atom-<country>`); `off` = none. |
 | `METEOALARM_AREAS` | empty (all) | Areas of that country to keep, comma-separated, as in the feed's `cap:areaDesc`. |
 | `FORECAST_SECONDS`, `AIR_QUALITY_SECONDS`, `METAR_SECONDS`, `OFFICIAL_SECONDS`, `WARNINGS_SECONDS` | `900`, `3600`, `1200`, `3600`, `900` | Poll interval of each source, seconds (minimum 60). |
-| `DATA_DIR` | empty | A folder for the [archive](#archive). Empty = nothing is written, the past days are asked again after every restart. |
+| `DATA_DIR` | empty | A folder for the [archive](#archive). Empty = nothing is written and nothing is learnt. |
 | `ARCHIVE_PLACES`, `ARCHIVE_YEARS` | empty, `2` | Ids of the places whose past years go to the archive, and how many full years. |
 | `RADAR` | `false` | Follow the rain over Cyprus by its two [radars](#rain-radar). Needs `DATA_DIR`. |
 | `GAUGES` | `false` | Collect the [automatic stations](#automatic-stations-of-cyprus) of the Department of Meteorology of Cyprus. |
@@ -136,6 +136,21 @@ With `DATA_DIR` the past is fetched once and then read from the files (gzip JSON
 - `years/<place>/<year>.json.gz`: `ARCHIVE_YEARS` full past years of `ARCHIVE_PLACES` by the hour from the [Open-Meteo archive](https://open-meteo.com/en/docs/historical-weather-api) (reanalysis, not
   station readings): temperature, humidity, precipitation, weather code, clouds, wind and gusts. A year costs 26 calls, one is asked a minute and only while less than
   30 % of the limit is used. A new year is added a week after its end.
+
+## Engine
+
+`weather_engine.py` is a process of its own: it learns, the exporter collects and applies. It never goes to the internet (run it with `network_mode: none`), reads `DATA_DIR` and writes the SQLite
+database `DATA_DIR/engine/engine.db`: `taught` (what the exporter applies), `hours` (what was forecast for an hour the day before and what was measured, never thrown away) and `nights` (how wrong
+everybody was). It learns after a start, every night at 4 and when a new station has come; the radar rule and the map of the hills every 6 hours. When it stops, the last lessons stay in use.
+
+- The usual mistakes of the models, the chances of rain and snow, how long a mistake of now lasts, the radar rule: as described in the other sections.
+- **The correction of the hours.** A linear model (ridge) for all stations together and one for each, their mean. It sees how far every model is from our forecast, how much they disagree, whether it is
+  warmer than in the last week, the hour, and what was left of our mistakes in the days before. It is used for a place only after 14 nights of its own and while it has been wrong by at least
+  2 % less than our forecast without it in the last five weeks, every week told by what was known before it. Otherwise it is off, by itself.
+- 20 stations, 30 December 2026, temperature by the hour a day ahead: Open-Meteo 1.17°, ours 0.93°, with the engine 0.90°. Boosted trees and a small neural network gave the same and need libraries.
+
+`GET /api/engine` returns the last night: `at`, `nights` of `needed`, `places`: `open_meteo`, `ours`, `engine` (mean mistakes, °C), `used`, and `week_before`, the same three a week earlier.
+Metrics: `weather_engine_last_night_timestamp_seconds`, `weather_forecast_error_degrees{place,by}`.
 
 `GET /api/days?place=<id>` returns what the airport nearby saw on each of the last 120 days: `[lowest, highest, rain or snow, snow]`; 404 = no airport or not read yet.
 
