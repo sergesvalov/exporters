@@ -175,6 +175,9 @@ everybody was). It learns after a start, every night at 4 and when a new station
 
 Every night the engine decides where it helps. Without the file or for another airport everything works as before.
 
+**What it was taught on.** Past forecasts and the sky: weather data by [Open-Meteo.com](https://open-meteo.com/), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). What was measured: airport METAR from the archive of the
+[Iowa Environmental Mesonet](https://mesonet.agron.iastate.edu/) of Iowa State University. The data was changed: matched by the hour and turned into the weights of `weather_school.json`. No private sensors are in it.
+
 Taught until 31 August 2026 and checked on the 35 days to 30 December 2026, mean mistake a day ahead, 15 airports: Open-Meteo 1.20°, ours 0.99°, linear engine 0.95°, with the network 0.93°. The four airports of Cyprus: 1.29°, 1.06°, 1.03°, 1.00° without the sky and 0.97° with it, better at each of them. Rain, three
 half-years it had not seen: the Brier score is 10–12 % lower.
 
