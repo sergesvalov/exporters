@@ -1,6 +1,7 @@
 """The learning process: is a mistake that the models share found, checked on unseen days, used only when it helps, and applied by the exporter as it was learnt."""
 import contextlib
 import gzip
+import io
 import json
 import os
 import random
@@ -192,6 +193,33 @@ class EngineTest(unittest.TestCase):
         for station, one in school["rain"].items():
             dry, wet = (ws.net_chance(one, [mm] * 6, "2027-01-15") for mm in (0, 10))
             self.assertTrue(wet > dry + 25 and (dry < 40 or station[0] == "U"), (station, dry, wet))  # single snowflakes: the engine leaves it out in such weather
+
+    def test_more_is_fetched_to_what_is_kept(self):
+        """tools/teach_school.py: reports are added to the end, only the last window of forecasts is taken anew, the third time nothing is asked."""
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools"))
+        import teach_school as ts
+        asked, day = [], ts.date
+        folder, config, only = self.folder, os.path.join(self.folder, "c.txt"), os.path.join(self.folder, "only.txt")
+        for path, text in ((config, json.dumps({"stations": [{"id": i, "latitude": 35.0, "longitude": 33.0} for i in ("LCPH", "LCLK")]})), (only, "LCPH\n")):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+
+        def source(request, timeout):
+            q = ts.urllib.parse.parse_qs(ts.urllib.parse.urlparse(request.full_url).query)
+            asked.append((q["start_date"][0], q["end_date"][0], "models" in q) if "hourly" in q else tuple(int(q[k][0]) for k in ("month1", "day1", "month2", "day2")))
+            text = json.dumps({"hourly": {"time": [q["end_date"][0] + "T23:00"]}}) if "hourly" in q else "station,valid,tmpc,wxcodes\nLCPH,2026-{:02}-{:02} 12:00,20,M\n".format(*asked[-1][2:])
+            return contextlib.closing(unittest.mock.Mock(read=lambda: text.encode()))
+        with unittest.mock.patch.object(ts.urllib.request, "urlopen", source), unittest.mock.patch.object(ts.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+            ts.fetch(folder, config, day(2026, 3, 1), day(2026, 6, 10), only)
+            self.assertEqual(asked, [(2, 28, 6, 12), ("2026-03-01", "2026-05-30", True), ("2026-03-01", "2026-05-30", False), ("2026-05-31", "2026-06-10", True), ("2026-05-31", "2026-06-10", False)])
+            asked.clear()
+            ts.fetch(folder, config, day(2026, 3, 1), day(2026, 7, 1), only)
+            self.assertEqual(asked, [(6, 13, 7, 3), ("2026-05-31", "2026-07-01", True), ("2026-05-31", "2026-07-01", False)])
+            asked.clear()
+            ts.fetch(folder, config, day(2026, 3, 1), day(2026, 7, 1), only)
+            self.assertEqual(asked, [])
+        with open(os.path.join(folder, "LCPH.csv"), encoding="utf-8") as f:
+            self.assertEqual(f.read().count("\n"), 3)
 
     def test_nothing_to_learn_from(self):
         with contextlib.closing(we.open_db()) as db:
