@@ -1,7 +1,7 @@
 """Teaches the small neural networks of weather_school.json on years of forecasts and of airport reports. Run by hand, about once a year; needs numpy.
 
     python tools/teach_school.py fetch <folder> --config config.json --since 2024-03-01 --until 2026-08-31
-    python tools/teach_school.py teach <folder> --until 2026-08-31
+    python tools/teach_school.py teach <folder> --config config.json --until 2026-08-31
 
 `fetch` asks the sources slowly, one request at a time with random pauses, and goes on where it was stopped. Leave the last months out (--until): the engine
 checks the networks on days they have not seen. The signs they look at come from weather_engine.py and weather_school.py, so they are the same in the service.
@@ -29,13 +29,18 @@ import weather_forecast as wf  # noqa: E402
 import weather_school as ws  # noqa: E402
 
 ZONES = {"LC": "Asia/Nicosia", "LL": "Asia/Jerusalem", "UD": "Asia/Yerevan", "UG": "Asia/Tbilisi", "UN": "Asia/Novosibirsk", "UR": "Europe/Moscow", "UU": "Europe/Moscow"}
+SKY_OF = "LC"  # the airports of Cyprus: their networks look at the sky and the sun too; elsewhere they were left as they are
 WINDOW = 90  # days in one request
 FULL_DAY = 14  # hours with a report: fewer say nothing about a dry day
 FIRST_CASES = 60  # days of rain before an airport counts
 
 
+def airports(config):
+    return [s for s in json.loads(Path(config).read_text(encoding="utf-8"))["stations"] if str(s["id"])[:2] in ZONES]
+
+
 def fetch(folder, config, since, until):
-    stations = [s for s in json.loads(Path(config).read_text(encoding="utf-8"))["stations"] if str(s["id"])[:2] in ZONES]
+    stations = airports(config)
 
     def get(name, url):
         path = Path(folder, name)
@@ -61,22 +66,35 @@ def fetch(folder, config, since, until):
         a = since
         while a <= until:
             b = min(until, a + timedelta(days=WINDOW))
+            what = {"latitude": s["latitude"], "longitude": s["longitude"], "timezone": ZONES[s["id"][:2]], "start_date": a, "end_date": b}
             get(f"{s['id']}_{a}.json", wf.PAST_FORECASTS_URL + "?" + urllib.parse.urlencode({
-                "latitude": s["latitude"], "longitude": s["longitude"], "timezone": ZONES[s["id"][:2]], "start_date": a, "end_date": b,
-                "hourly": "temperature_2m_previous_day1,precipitation_previous_day1", "models": ",".join(we.MODELS)}))
+                **what, "hourly": "temperature_2m_previous_day1,precipitation_previous_day1", "models": ",".join(we.MODELS)}))
+            if s["id"].startswith(SKY_OF):
+                get(f"sky_{s['id']}_{a}.json", wf.PAST_FORECASTS_URL + "?" + urllib.parse.urlencode({**what, "hourly": ",".join(f"{k}_previous_day1" for k in ws.SKY)}))
             a = b + timedelta(days=1)
 
 
 def read(job):
     """(station, [signs, what was left of our mistake] of the temperature, [signs, did it rain])."""
-    folder, station, until = job
-    zone, hourly = ZONES[station[:2]], {}
+    folder, station, until, eyes = job
+    zone, hourly, sky = ZONES[station[:2]], {}, {}
     for path in sorted(glob.glob(f"{folder}/{station}_*.json")):
         for k, v in json.loads(Path(path).read_text())["hourly"].items():
             hourly.setdefault(k, []).extend(v)
+    for path in sorted(glob.glob(f"{folder}/sky_{station}_*.json")) if eyes else ():
+        for k, v in json.loads(Path(path).read_text())["hourly"].items():
+            sky.setdefault(k, []).extend(v)
+    for k in sky:
+        if k != "time":
+            said = dict(zip(sky["time"], sky[k]))
+            hourly[k] = [said.get(t) for t in hourly["time"]]
     reports = wf.read_past_metar(Path(folder, station + ".csv").read_text())
     pupil = we.Pupil(station, {"hourly": hourly}, we.hours_seen(reports, zone))
-    warm = [([*x, *ws.season(pupil.days[n])], y) for n, _, x, y in pupil.rows if pupil.days[n] <= until]
+    warm = []
+    for n, h, x, y in pupil.rows:
+        day, seen_sky = pupil.days[n], pupil.sky[pupil.days[n]][h]
+        if day <= until and not (eyes and None in seen_sky):
+            warm.append(([*x, *ws.season(day), *(ws.sky_signs(eyes, day, h, seen_sky) if eyes else ())], y))
     seen, rain = {}, []
     for at, (_, weather) in reports.items():
         here = datetime.fromisoformat(at).replace(tzinfo=timezone.utc).astimezone(ZoneInfo(zone))
@@ -135,18 +153,19 @@ def packed(P, own=None):
 def teach_temperature(job):
     """Two networks for an airport: its places have weather of their own."""
     import numpy as np
-    station, rows = job
+    station, rows, eyes = job
     mean, width, Z = scale(np.array([x for x, _ in rows]))
     y = np.array([v for _, v in rows])
-    return station, {"mean": tidy(mean), "width": tidy(width), "nets": [packed(net(Z, y, seed, 16, 12, 256, 1e-2, False, False)) for seed in range(2)]}
+    return station, {**eyes, "mean": tidy(mean), "width": tidy(width), "nets": [packed(net(Z, y, seed, 16, 12, 256, 1e-2, False, False)) for seed in range(2)]}
 
 
-def teach(folder, until):
+def teach(folder, config, until):
     import numpy as np
+    eyes = {s["id"]: {"at": [s["latitude"], s["longitude"]], "zone": ZONES[SKY_OF]} for s in airports(config) if s["id"].startswith(SKY_OF)}
     stations = sorted(Path(p).stem for p in glob.glob(f"{folder}/*.csv"))
     with ProcessPoolExecutor(4) as pool:
-        found = list(pool.map(read, [(folder, s, until) for s in stations]))
-        temperature = dict(pool.map(teach_temperature, [(s, warm) for s, warm, _ in found if warm]))
+        found = list(pool.map(read, [(folder, s, until, eyes.get(s, {})) for s in stations]))
+        temperature = dict(pool.map(teach_temperature, [(s, warm, eyes.get(s, {})) for s, warm, _ in found if warm]))
     wet = [(s, rows) for s, _, rows in found if len(rows) >= FIRST_CASES]
     mean, width, Z = scale(np.array([x for _, rows in wet for x, _ in rows]))
     own = np.repeat(np.eye(len(wet)), [len(rows) for _, rows in wet], axis=0)  # one for all, each row says which airport it is
@@ -166,4 +185,4 @@ if __name__ == "__main__":
     args.add_argument("--since", type=date.fromisoformat, default=date(2024, 3, 1))
     args.add_argument("--until", type=date.fromisoformat, default=date.today() - timedelta(days=120))
     a = args.parse_args()
-    fetch(a.folder, a.config, a.since, a.until) if a.what == "fetch" else teach(a.folder, str(a.until))
+    fetch(a.folder, a.config, a.since, a.until) if a.what == "fetch" else teach(a.folder, a.config, str(a.until))

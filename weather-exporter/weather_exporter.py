@@ -47,7 +47,7 @@ from weather_services import (
     silam_url, station_reading, station_sources, translated)
 from weather_forecast import (
     POLLEN, RAIN_RADIUS, Years, build_air_quality, build_forecast, collect_past, engine_metrics, ensemble_url, forecast_url, fresh_basis, fresh_hours,
-    hours_by_start, json_air_quality, json_forecast, json_marine, json_models, json_rows, models_url, nearest, own_forecast, rain_chances,
+    hours_by_start, json_air_quality, json_forecast, json_marine, json_models, json_rows, models_url, nearest, own_forecast, rain_chances, sky_hours,
     read_ensemble, read_forecast, thermometers)
 from weather_radar import Radar
 
@@ -338,12 +338,13 @@ class Poller:
         parts = {name: data for name, data, _, _ in snapshot if data is not None}
         learnt = TAUGHT.lessons(self.place["id"])
         if "models" in parts:
+            sky = sky_hours(parts.get("forecast"), offset)
             try:
-                out.update(own_forecast(learnt, parts["models"], out["daily"], out["hourly"], offset))
+                out.update(own_forecast(learnt, parts["models"], out["daily"], out["hourly"], offset, sky))
             except Exception as e:
                 log(f"own forecast: {type(e).__name__}: {e}")
             try:
-                out.update(fresh_basis(learnt, parts["models"], (parts.get("forecast") or {}).get("past_hourly"), out, offset))
+                out.update(fresh_basis(learnt, parts["models"], (parts.get("forecast") or {}).get("past_hourly"), out, offset, sky))
             except Exception as e:
                 log(f"next hours: {type(e).__name__}: {e}")
         rain_chances(learnt["chances"], out["hourly"], out["daily"], (parts.get("models") or {}).get("daily"), offset)

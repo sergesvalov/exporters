@@ -12,7 +12,7 @@ from weather_common import (
     AIR_DAILY, AMOUNT_TRACE, ARCHIVE_YEARS, DATA_DIR, DAY, DUST_HIGH, ENSEMBLE_URL, FORECAST_DAYS, FORECAST_HOURS, FORECAST_URL, H, HOME, HOSTS, Metrics,
     PAST_FORECASTS_URL, PAST_METAR_URL, QUOTA_ARCHIVE, STATIONS, SYNOP_URL, TAUGHT, Values, average, column, country_of, http_get, keep, kilometres,
     local_date_of, local_ts, log, logistic, mean_amount, number, read_kept, scaled, waves)
-from weather_school import net_chance, with_school
+from weather_school import SKY, net_chance, taught, with_school
 from weather_services import synop_reports
 
 
@@ -256,7 +256,7 @@ def forecast_url(place=HOME):
         "forecast_days": FORECAST_DAYS, "forecast_hours": FORECAST_HOURS + 1, "past_hours": PAST_HOURS,
         "current": "temperature_2m,relative_humidity_2m,apparent_temperature,dew_point_2m,precipitation,weather_code,"
                    "cloud_cover,pressure_msl,wind_speed_10m,wind_direction_10m,wind_gusts_10m,uv_index,is_day",
-        "hourly": ",".join(HOURLY),
+        "hourly": ",".join((*HOURLY, *(() if country_of(place["id"]) else (k for k in SKY if k not in HOURLY)))),  # the network looks at the sky in Cyprus only
         "minutely_15": "precipitation,weather_code", "forecast_minutely_15": 16,
         "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max,"
                  "wind_speed_10m_max,wind_gusts_10m_max,uv_index_max,sunrise,sunset,daylight_duration,snowfall_sum"})
@@ -341,8 +341,15 @@ def past_forecasts_url(station, zone, days=LEARN_DAYS):
 
 
 def past_chances_url(station, zone, days=LEARN_DAYS):
+    """With the sky where the network looks at it."""
+    sky = [f"{k}_previous_day1" for k in SKY] if looks_at_sky(station) else []
     return PAST_FORECASTS_URL + "?" + urllib.parse.urlencode({
-        "latitude": station["latitude"], "longitude": station["longitude"], "timezone": zone, "past_days": days, "forecast_days": 1, "hourly": "precipitation_probability"})
+        "latitude": station["latitude"], "longitude": station["longitude"], "timezone": zone, "past_days": days, "forecast_days": 1,
+        "hourly": ",".join(["precipitation_probability", *sky])})
+
+
+def looks_at_sky(station):
+    return "at" in (taught("temperature", station["id"]) or {})
 
 
 def past_synop(station, now, days=LEARN_DAYS):
@@ -380,7 +387,8 @@ class Past:
             known = read_kept(name) or {"metar": {}, "forecast": {}}
             recent = min(max(known[k], default="") for k in known) >= time.strftime("%Y-%m-%d", time.gmtime(now - 5 * DAY))
             last = known["forecast"][max(known["forecast"])] if recent else {}
-            whole = "probability" in last and all(f"temperature_2m_previous_day1_{m}" in last for m in EXTRA)  # older versions kept less
+            whole = "probability" in last and all(f"temperature_2m_previous_day1_{m}" in last for m in EXTRA) and (
+                "cloud_cover_previous_day1" in last or not looks_at_sky(station))  # older versions kept less
             days = 7 if whole else LEARN_DAYS
             try:
                 metar = (past_synop(station, now, days) if str(station["id"]).isdigit() else
@@ -388,7 +396,9 @@ class Past:
                 time.sleep(self.pause)
                 hourly = json.loads(http_get(past_forecasts_url(station, zone, days), timeout=60)).get("hourly") or {}
                 chance = json.loads(http_get(past_chances_url(station, zone, days), timeout=60)).get("hourly") or {}
-                hourly["probability"] = [dict(zip(chance.get("time") or [], chance.get("precipitation_probability") or [])).get(t) for t in hourly.get("time") or []]
+                for k in [k for k in chance if k != "time"]:
+                    said = dict(zip(chance.get("time") or [], chance[k]))
+                    hourly["probability" if k == "precipitation_probability" else k] = [said.get(t) for t in hourly.get("time") or []]
             except OSError as e:
                 if not recent:
                     raise
@@ -527,19 +537,25 @@ CHANCE_DAYS = 4  # a promise for a later day comes true less often than the coun
 ENGINE_MOST = 3  # degrees: a larger correction is a mistake of the engine itself
 
 
-def engine_correction(engine, each, ours, hour, date):
+def engine_correction(engine, each, ours, hour, date, sky=None):
     """What weather_engine.py adds to our forecast of an hour. each: the models without their usual mistakes, None = it says nothing. The features are those of Pupil.features."""
     middle = average([t for t in each if t is not None])
     each = [middle if t is None else t for t in each]
     features = [*(t - ours for t in each), math.sqrt(average([(t - middle) ** 2 for t in each])), 0.0 if engine["level"] is None else ours - engine["level"]]
     found = engine["base"][hour] + sum(w * f for w, f in zip(engine["weights"], features))
     if engine.get("school"):
-        found = with_school(engine["school"], found, [*features, *engine["late"][hour]], date)
+        found = with_school(engine["school"], found, [*features, *engine["late"][hour]], date, hour, sky)
     return max(-ENGINE_MOST, min(ENGINE_MOST, found))
 
 
-def own_hours(learnt, models, hourly, offset):
-    """[{time, temperature}] of our forecast by the hour; empty when it is not better there."""
+def sky_hours(forecast, offset):
+    """{Unix time: the values of SKY} from the answer of forecast_url, the hours just gone too; the wind there is in m/s."""
+    rows = [r for part in ("past_hourly", "hourly") for r in json_rows((forecast or {}).get(part), {k: k for k in SKY}, offset, "time")]
+    return {r["time"]: [r[k] if r[k] is None or k != "wind_speed_10m" else r[k] * 3.6 for k in SKY] for r in rows}
+
+
+def own_hours(learnt, models, hourly, offset, sky=None):
+    """[{time, temperature}] of our forecast by the hour; empty when it is not better there. sky: of sky_hours."""
     if not learnt:
         return []
     at = {local_ts(t, offset): i for i, t in enumerate(models.get("time") or [])}
@@ -552,12 +568,12 @@ def own_hours(learnt, models, hourly, offset):
         if len(found) >= 3:
             ours = sum(v * w for v, w in found) / sum(w for _, w in found)
             if engine:
-                ours += engine_correction(engine, [None if said.get(m) is None else said[m] - bias[hour] for m, (bias, _) in engine["models"].items()], ours, hour, local_date_of(row["time"], offset))
+                ours += engine_correction(engine, [None if said.get(m) is None else said[m] - bias[hour] for m, (bias, _) in engine["models"].items()], ours, hour, local_date_of(row["time"], offset), (sky or {}).get(row["time"]))
             out.append({"time": row["time"], "temperature": round(ours, 1)})
     return out
 
 
-def own_forecast(learnt, models, daily, hourly=(), offset=0):
+def own_forecast(learnt, models, daily, hourly=(), offset=0, sky=None):
     """{own, rain_check, snow_check}: the days of our forecast, and how often it rained or snowed when as many models promised it."""
     days = models.get("daily") or {}
     rows_ = {d["date"]: d for d in daily}
@@ -580,10 +596,10 @@ def own_forecast(learnt, models, daily, hourly=(), offset=0):
             came, all_days = learnt[kind].get(str(n), [0, 0])
             if len(found) == len(LEARN_FROM) and all_days >= RAIN_CASES and (n or kind == "rain"):
                 checks[kind].append({"date": date, "models": n, "of": len(found), "came": came, "days": all_days})
-    return {"own": {**{k: learnt[k] for k in ("station", "days", "error", "open_meteo")}, "list": own, "hours": own_hours(learnt.get("hours"), models.get("hourly") or {}, hourly, offset)} if own else None, "rain_check": checks["rain"] or None, "snow_check": checks["snow"] or None}
+    return {"own": {**{k: learnt[k] for k in ("station", "days", "error", "open_meteo")}, "list": own, "hours": own_hours(learnt.get("hours"), models.get("hourly") or {}, hourly, offset, sky)} if own else None, "rain_check": checks["rain"] or None, "snow_check": checks["snow"] or None}
 
 
-def fresh_basis(learnt, models, past, out, offset):
+def fresh_basis(learnt, models, past, out, offset, sky=None):
     """{fresh: {station, weights, hours}} for Places.document, which knows the thermometers; {} when taking off the mistake of now has not helped here."""
     ours = bool((out["own"] or {}).get("hours"))
     weights = (learnt.get("fresh") or {}).get("own" if ours else "model")
@@ -591,7 +607,7 @@ def fresh_basis(learnt, models, past, out, offset):
         return {}
     gone = [{"time": h["time"], "temperature": h["temperature"]} for h in json_rows(past, {"temperature_2m": "temperature"}, offset, "time")]
     rows = gone[-FRESH_HOURS - 1:] + [{"time": h["time"], "temperature": h["temperature"]} for h in out["hourly"][:FRESH_HOURS + 2]]
-    return {"fresh": {"station": learnt["station"], "weights": weights, "hours": own_hours(learnt["hours"], models.get("hourly") or {}, rows, offset) if ours else rows}}
+    return {"fresh": {"station": learnt["station"], "weights": weights, "hours": own_hours(learnt["hours"], models.get("hourly") or {}, rows, offset, sky) if ours else rows}}
 
 
 def collect_past(place, stations, airport):

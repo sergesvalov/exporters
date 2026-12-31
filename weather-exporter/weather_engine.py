@@ -28,7 +28,7 @@ from weather_common import DAY, ENGINE_DB, HOME, PLACES, RADAR, STATIONS, AMOUNT
 from weather_forecast import (
     EXTRA, FRESH_HOURS, LEARN_DAYS, LEARN_FROM, RAIN_RADIUS, SNOWY, WET, along, chance_by_amount, chance_of, nearest, thermometers)
 from weather_radar import RADARS, RADAR_FEW, RADAR_PROMISE, RADAR_RULES, radar_expected, wet_cells
-from weather_school import net_chance, taught, with_school
+from weather_school import SKY, net_chance, taught, with_school
 
 TEAMS = (LEARN_FROM, (*LEARN_FROM, EXTRA[0]), (*LEARN_FROM, *EXTRA))
 FULL_DAY, FULL_DAY_SYNOP = 20, 7  # hours with a report in a day; many stations report once in three hours
@@ -358,12 +358,13 @@ class Pupil:
 
     def __init__(self, station, forecasts, hours):
         self.station, self.hours = station, hours
-        hourly, self.said = forecasts.get("hourly") or {}, {}
+        hourly, self.said, self.sky = forecasts.get("hourly") or {}, {}, {}  # sky: {day: {hour: the values of SKY}}
         for i, when in enumerate(hourly.get("time") or []):
             temps = [column(hourly, f"temperature_2m_previous_day1_{m}", i) for m in MODELS]
             if None not in temps[:len(LEARN_FROM)]:
                 mean = average([t for t in temps if t is not None])
                 self.said.setdefault(when[:10], {})[int(when[11:13])] = [mean if t is None else t for t in temps]
+                self.sky.setdefault(when[:10], {})[int(when[11:13])] = [column(hourly, f"{k}_previous_day1", i) for k in SKY]
         self.days = [d for d in sorted(self.said) if len(self.said[d]) >= 23 and len(hours.get(d, ())) >= FULL_DAY_SYNOP - 1]
         self.miss = [[{h: self.said[d][h][m] - t for h, t in hours[d].items() if h in self.said[d]} for d in self.days] for m in range(len(MODELS))]
         self.rows, self.ours = [], {}  # [(day, hour, features, what is left)], {day: {hour: (what is left, our forecast)}}
@@ -438,7 +439,7 @@ def study(pupils):
             for n, h, x, y in p.rows:
                 if start <= first(p.days[n]) < end:
                     ours = p.ours[n][h][1]
-                    said[p.station].append((p.days[n], h, round(ours + y, 1), p.said[p.days[n]][h][0], round(ours, 2), round(ours + with_school(taught("temperature", p.station), value_of(models[p.station], x), x, p.days[n]), 2)))
+                    said[p.station].append((p.days[n], h, round(ours + y, 1), p.said[p.days[n]][h][0], round(ours, 2), round(ours + with_school(taught("temperature", p.station), value_of(models[p.station], x), x, p.days[n], h, p.sky[p.days[n]][h]), 2)))
     models = learn(last + timedelta(days=1))
     for p in pupils:
         rows = said[p.station]

@@ -14,7 +14,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-__version__ = "1.34.0"
+__version__ = "1.35.0"
 
 
 def load_config(path):

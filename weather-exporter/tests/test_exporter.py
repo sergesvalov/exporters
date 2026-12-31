@@ -1039,12 +1039,12 @@ class LessonsTest(unittest.TestCase):
             if "iastate" in url:
                 return "station,valid,tmpc,wxcodes\n" + "".join(f"LCPH,2026-12-{day} {h:02}:00,{h},{'-RA' if h == 3 else 'M'}\n" for h in range(22))
             if "precipitation_probability" in url:
-                return json.dumps({"hourly": {"time": [f"2026-12-{day}T00:00"], "precipitation_probability": [day]}})
+                return json.dumps({"hourly": {"time": [f"2026-12-{day}T00:00"], "precipitation_probability": [day], **({"cloud_cover_previous_day1": [day]} if "cloud_cover" in url else {})}})
             return json.dumps({"hourly": {"time": [f"2026-12-{day}T00:00"], **{f"temperature_2m_previous_day1_{m}": [day] for m in wx.EXTRA}}})
         with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.object(wx, "http_get", source), unittest.mock.patch.object(wx, "DATA_DIR", folder):
             get = lambda: (wx.Past(lambda: now[0], 0).collect({"id": "LCPH", "latitude": 1, "longitude": 2}, "UTC"), we.kept("LCPH", "UTC", now[0]))[1]  # noqa: E731 - every time as after a restart
             get()
-            both = ({"hourly": {"time": ["2026-12-26T00:00", "2026-12-27T00:00"], **{f"temperature_2m_previous_day1_{m}": [26, 27] for m in wx.EXTRA}, "probability": [26, 27]}},
+            both = ({"hourly": {"time": ["2026-12-26T00:00", "2026-12-27T00:00"], **{f"temperature_2m_previous_day1_{m}": [26, 27] for m in wx.EXTRA}, "probability": [26, 27], "cloud_cover_previous_day1": [26, 27]}},
                     {f"2026-12-{day} {h:02}:00": [h, "-RA" if h == 3 else ""] for day in (26, 27) for h in range(22)})
             self.assertEqual(we.days_seen(get()[1], "UTC"), {"2026-12-26": (0, 21, True, False), "2026-12-27": (0, 21, True, False)})
             self.assertEqual(get(), both, "the sources are silent: the kept days are used")

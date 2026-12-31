@@ -120,6 +120,37 @@ class EngineTest(unittest.TestCase):
             self.assertEqual(ws.with_school(ws.taught("temperature", "BBBB"), 1.0, [], "2026-12-05"), 1.0, "another airport")
             self.assertGreater(we.study([pupil])["AAAA"]["engine"], 0.5, "a network that is wrong by two degrees is seen in the check")
 
+    def test_the_sky_of_cyprus(self):
+        """A network with `at` looks at the sky and the sun, in the check and in the exporter alike; without the sky it keeps silent."""
+        self.assertTrue(all(("at" in one) == (s[:2] == "LC") for s, one in ws.read_school()["temperature"].items()))
+        paphos = {"at": [34.72, 32.48], "zone": "Asia/Nicosia"}
+        (noon, summer), (night, winter), (morning, _) = (ws.sun(paphos, d, h) for d, h in (("2026-06-21", 13), ("2026-12-21", 0), ("2026-12-21", 7)))
+        self.assertTrue(noon > 0.97 and night < -0.9 and -0.1 < morning < 0.1, (noon, night, morning))  # it rises at 6:50
+        self.assertTrue(14.2 < summer < 14.6 and 9.5 < winter < 9.9, (summer, winter))
+        sky = [50.0, 0.0, 5.0, 270.0, 1020.0, 0.0]
+        signs = ws.sky_signs(paphos, "2026-12-21", 0, sky)
+        self.assertEqual((signs[1], signs[10], signs[11], signs[13]), (0.0, 0.0, 1.0, 0.0), "a clear night")
+        flat = {**paphos, "mean": [0] * 31, "width": [1] * 31, "nets": [{"into": [[0] * 31], "shift": [0], "out": [0], "line": [0] * 28 + [1, 0, 0], "start": 2.0}]}  # 2, and 3 on a clear night
+        self.assertEqual([ws.with_school(flat, 1.0, [0.0] * 15, "2026-12-21", 0, s) for s in (sky, None, [None, *sky[1:]])], [2.0, 1.0, 1.0])
+        kept = self.month()
+        pupil = we.Pupil("AAAA", kept[0], we.hours_seen(kept[1], "UTC"))
+        model, n, temps = we.study([pupil])["AAAA"]["model"], len(pupil.days), [20.0, 19.0, 21.5, 19.5, 20.5, 20.0]
+        each, ours = pupil.mean(pupil.usual(n), temps, 0)
+        with unittest.mock.patch.object(ws, "read_school", lambda: {"temperature": {"AAAA": flat}}):
+            doc = json.loads(json.dumps(we.engine_doc(pupil, model)))
+            plain, seen = (wx.engine_correction(doc, each, ours, 0, "2026-12-21", s) for s in (None, sky))
+            self.assertAlmostEqual(seen, (plain + 3) / 2, delta=0.01)
+            silent = we.study([pupil])["AAAA"]["engine"]
+            kept[0]["hourly"].update({f"{k}_previous_day1": [v] * len(kept[0]["hourly"]["time"]) for k, v in zip(ws.SKY, sky)})
+            self.assertGreater(we.study([we.Pupil("AAAA", kept[0], we.hours_seen(kept[1], "UTC"))])["AAAA"]["engine"], silent + 0.5, "it is judged as soon as the sky is there")
+            self.assertIn("cloud_cover_previous_day1", wx.past_chances_url({"id": "AAAA", "latitude": 1, "longitude": 2}, "UTC"))
+        self.assertNotIn("cloud_cover", wx.past_chances_url({"id": "BBBB", "latitude": 1, "longitude": 2}, "UTC"))
+        self.assertIn("shortwave_radiation", wx.forecast_url())
+        self.assertNotIn("shortwave_radiation", wx.forecast_url(dict(wx.HOME, id="ru-moscow")))
+        block = lambda t, wind: {"time": [t], **{k: [1.0] for k in ws.SKY}, "wind_speed_10m": [wind]}  # noqa: E731
+        self.assertEqual(wx.sky_hours({"past_hourly": block("2026-12-21T00:00", 10.0), "hourly": block("2026-12-21T01:00", None)}, 7200),
+                         {1797804000: [1, 1, 36, 1, 1, 1], 1797807600: [1, 1, None, 1, 1, 1]})
+
     def month(self):
         self.keep("AAAA", world(1, True))
         return we.kept("AAAA", "UTC", NOW)

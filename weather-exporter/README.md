@@ -165,22 +165,24 @@ everybody was). It learns after a start, every night at 4 and when a new station
 
 ### School
 
-`weather_school.py` is the neural network: one layer, plain Python, taught once on years of forecasts and shipped as `weather_school.json` (15 airports, 125 KB). It corrects two things:
+`weather_school.py` is the neural network: one layer, plain Python, taught once on years of forecasts and shipped as `weather_school.json` (15 airports, 140 KB). It corrects two things:
 
-- the temperature of an hour: two networks of 16 neurons for each airport; the mean with the linear engine goes through the same gate as before;
+- the temperature of an hour: two networks of 16 neurons for each airport; the mean with the linear engine goes through the same gate as before.
+  In Cyprus they also look at the sky of Open-Meteo for the hour (humidity, cloud, wind, pressure, radiation), at the height of the sun and the length of the day: a clear calm night cools more than a
+  windy one. When the sky is not known, the linear engine works alone;
 - the chance of rain of a day (`chances.net`): three networks of 10 neurons for 14 airports, from the amounts of six models and the season. The mean with the chance people would see otherwise is used
   where it was at least 5 % better (Brier) on the last days of the airport itself.
 
 Every night the engine decides where it helps. Without the file or for another airport everything works as before.
 
-Taught until 31 August 2026 and checked on the 35 days to 30 December 2026, mean mistake a day ahead, 15 airports: Open-Meteo 1.20°, ours 0.99°, linear engine 0.95°, with the network 0.93°. Rain, three
+Taught until 31 August 2026 and checked on the 35 days to 30 December 2026, mean mistake a day ahead, 15 airports: Open-Meteo 1.20°, ours 0.99°, linear engine 0.95°, with the network 0.93°. The four airports of Cyprus: 1.29°, 1.06°, 1.03°, 1.00° without the sky and 0.97° with it, better at each of them. Rain, three
 half-years it had not seen: the Brier score is 10–12 % lower.
 
 To teach it again, about once a year (needs numpy; leave the last four months out, the engine checks the network on them):
 
 ```sh
 python tools/teach_school.py fetch school --config config.json --since 2024-03-01 --until 2027-08-31   # about an hour: one request at a time
-python tools/teach_school.py teach school --until 2027-08-31                                          # less than a minute
+python tools/teach_school.py teach school --config config.json --until 2027-08-31                     # less than a minute
 ```
 
 `GET /api/engine` returns the last night: `at`, `nights` of `needed`, `places`: `open_meteo`, `ours`, `engine` (mean mistakes, °C), `used`, `rain_network` (the network of the rain helps there; its own answer is `daily[].chance_net`), and `week_before`, the same three a week earlier.
